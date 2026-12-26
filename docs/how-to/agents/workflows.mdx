@@ -1,0 +1,150 @@
+---
+title: Coding agent workflows
+description: Everyday ways to run Claude Code, OpenCode, and Antigravity on your projects with msb agent
+icon: "route"
+---
+
+These workflows use `msb agent`, which runs a coding agent in a local microVM with your project mounted at `/workspace`. See [Agent commands](/cli/agent-commands) for every flag and credential option.
+
+## Start on a project
+
+Store a credential once, then launch from your project folder. For a Claude subscription, run `claude setup-token` on your host and paste the token when prompted:
+
+```bash Shell
+msb agent login claude
+cd ~/work/my-app
+msb agent claude
+```
+
+The first launch installs the agent into a cached template, so it takes longer than later ones. Claude Code then asks whether you trust `/workspace`.
+
+You can also pass the folder instead of changing into it:
+
+```bash Shell
+msb agent claude ~/work/my-app
+```
+
+Edits go straight to the files on your host, so review them with your usual tools, such as `git diff`.
+
+## Come back later
+
+Run the same command again. It reconnects to the same sandbox, with its installed tools and agent history:
+
+```bash Shell
+msb agent claude ~/work/my-app
+msb agent claude ~/work/my-app -- --continue   # resume Claude Code's last conversation
+```
+
+Exiting the agent leaves the sandbox running until it has been idle for 30 minutes. To free its memory sooner, stop it from the project folder:
+
+```bash Shell
+cd ~/work/my-app
+msb agent stop
+```
+
+## Give the agent reference material
+
+Add folders after the project. Append `:ro` to stop the agent from changing one:
+
+```bash Shell
+msb agent claude ~/work/my-app ~/work/api-specs:ro
+```
+
+The extra folder appears at `/workspaces/api-specs`. Pass the same extra folders each time you reconnect. To change them, use a new `--name` or recreate the sandbox with `--fresh`.
+
+## Run a single task
+
+Arguments after `--` go to the agent, so you can run one prompt and get its output and exit code:
+
+```bash Shell
+msb agent claude ~/work/my-app -- -p "explain why the login test fails"
+msb agent opencode ~/work/my-app -- run "summarize the open TODOs"
+```
+
+## Let the agent work without prompts
+
+`--yolo` turns on the agent's own auto-approve option. Commit first, so you can see and undo what it changes:
+
+```bash Shell
+cd ~/work/my-app
+git switch -c agent/refactor-auth
+msb agent claude --yolo
+```
+
+<Warning>
+The microVM protects the rest of your machine, not the project. The agent can change or delete any file in the mounted folder, including uncommitted work. Review its changes before running project scripts on your host.
+</Warning>
+
+## Have two agents review each other
+
+Run each agent in its own terminal on the same project:
+
+```bash Shell
+msb agent claude ~/work/my-app   # terminal 1
+msb agent agy ~/work/my-app      # terminal 2
+```
+
+Each agent has its own sandbox, login, and history, but both work on the same files. They have no direct way to message each other, so have them exchange notes through the project:
+
+1. Ask each agent to write its plan to its own file, such as `.brainstorm/claude.md` and `.brainstorm/agy.md`.
+2. Ask each one to read and critique the other's file.
+3. Pick one agent to write the code, and ask the other to review the result.
+
+You prompt each turn yourself. Let only one agent edit code at a time, since nothing prevents conflicting changes.
+
+## Install project tools
+
+The template includes Git, curl, and ripgrep, but not language runtimes. The agent runs without root access, so install system packages from your host. Find the sandbox name, then run the installer as root:
+
+```bash Shell
+cd ~/work/my-app
+msb agent ls
+msb exec -u root <NAME> -- sh -c 'apt-get update && apt-get install -y python3 python3-venv'
+```
+
+The sandbox must be running. Packages stay installed until you remove or recreate it.
+
+## Try things in a shell
+
+`msb agent shell` opens Bash in the same kind of environment, without an agent:
+
+```bash Shell
+msb agent shell ~/work/my-app
+```
+
+This is a separate sandbox, so packages installed here are not available to your agents.
+
+## Update an agent
+
+Rebuild the template to install the current agent release for new sandboxes:
+
+```bash Shell
+msb agent update claude
+```
+
+Existing sandboxes keep the copy they started with. To move one to the new template, recreate it. This deletes the conversations and logins inside that sandbox, but not your project files or credentials stored with `msb agent login`:
+
+```bash Shell
+msb agent claude ~/work/my-app --fresh
+```
+
+## Clean up
+
+```bash Shell
+msb agent ls --all         # every agent sandbox
+msb agent stop --all       # stop them and keep their data
+msb agent rm               # delete the sandboxes for the current folder
+msb agent logout claude    # remove the stored credential
+```
+
+<Accordion title="Memory use and current limits">
+
+**Memory:** Claude Code and Antigravity sandboxes can use up to 4 GB each, and OpenCode and shell sandboxes up to 2 GB. This is a limit, not an upfront reservation, but the limits add up when several run at once. Set `--memory` and `--idle-timeout` when you first create a sandbox.
+
+**Git worktrees:** Git commands fail inside a linked worktree because its Git data is outside the mounted folder. Run the agent from the main checkout instead.
+
+**Dev servers:** `msb agent` has no option to publish ports, so a server started by the agent is not reachable from your host browser.
+
+**Google accounts:** You can sign in to Antigravity inside its sandbox with `agy login --no-browser`. That login belongs to one sandbox. A Gemini API key stored with `msb agent login google` works across all of them.
+
+</Accordion>

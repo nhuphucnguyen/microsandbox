@@ -18,6 +18,8 @@ msb agent claude
 
 The first launch prepares a cached template snapshot using the agent's official installer. Subsequent workspaces boot directly from that snapshot.
 
+For everyday recipes, such as resuming work or pairing two agents, see [Coding agent workflows](/how-to/agents/workflows).
+
 ## Launch an agent
 
 Use the short form or the explicit `run` subcommand — both accept identical arguments:
@@ -56,7 +58,7 @@ When `.git/hooks` already exists as a real directory at sandbox creation time, i
 
 On launch, `msb agent` copies only the host's effective `user.name` and `user.email` for the workspace into the guest user's `~/.gitconfig` if those keys are unset in the guest. Other host git settings (such as credential helpers, signing keys, and includes) are never copied.
 
-If the workspace is a linked git worktree (`.git` is a file pointing outside the mount), `msb agent` prints a warning because the gitdir lies outside `/workspace` and git commands fail inside the guest. Run `msb agent` from the main checkout instead, or mount the gitdir explicitly if needed.
+If the workspace is a linked git worktree (`.git` is a file pointing outside the mount), `msb agent` prints a warning because the gitdir lies outside `/workspace` and git commands fail inside the guest. Run `msb agent` from the main checkout instead.
 
 </Accordion>
 

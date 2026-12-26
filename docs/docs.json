@@ -296,6 +296,7 @@
                 "expanded": false,
                 "icon": "robot",
                 "pages": [
+                  "how-to/agents/workflows",
                   "how-to/agents/antigravity",
                   "how-to/agents/claude-code",
                   "how-to/agents/codex",
