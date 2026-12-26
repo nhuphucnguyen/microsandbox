@@ -9,7 +9,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        check, completion, context, image, install, pull, registry,
+        agent, check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
         secret, self_cmd, service,
         snapshot::{self, SnapshotCommands},
@@ -24,6 +24,10 @@ use microsandbox_cli::{
 //--------------------------------------------------------------------------------------------------
 
 const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
+    CommandGroup {
+        heading: "Agents",
+        commands: &["agent"],
+    },
     CommandGroup {
         heading: "Sandboxes",
         commands: &[
@@ -118,6 +122,10 @@ enum Commands {
         #[command(subcommand)]
         command: check::CheckCommands,
     },
+
+    /// Launch and manage isolated sandboxes for AI coding agents.
+    #[command(visible_alias = "agents")]
+    Agent(agent::AgentArgs),
 
     /// Manage sandboxes (also available as top-level commands).
     #[command(visible_alias = "sbx")]
@@ -904,6 +912,7 @@ fn run_async_command_anyhow(
             #[cfg(windows)]
             Commands::WindowsSelfSwap(args) => self_cmd::run_windows_self_swap(args).await,
 
+            Commands::Agent(args) => agent::run(args).await,
             Commands::Sandbox(args) => sandbox::run(args.command, log_level).await,
             Commands::Image(args) => image::run(args).await,
             Commands::Pull(args) => image::run_pull(args).await,
@@ -963,6 +972,7 @@ fn run_async_command_anyhow(
 // enters this path: a newer SDK must not migrate an older CLI's catalog.
 fn requires_current_catalog(command: &Commands) -> bool {
     match command {
+        Commands::Agent(args) => agent::requires_current_catalog(args),
         Commands::Sandbox(args) => matches!(
             args.command,
             sandbox::SandboxCommands::Run(_)
@@ -996,6 +1006,7 @@ fn supports_destination_selector(command: &Commands) -> bool {
 /// invalid so users can diagnose, repair, downgrade, or uninstall that setup.
 fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
+        Commands::Agent(args) => agent::is_backend_independent(args),
         Commands::Context(args) => args.command.is_some(),
         Commands::Secret(args) => !matches!(args.command, secret::SecretCommands::Migrate(_)),
         Commands::SchemaBaseline(_)
@@ -1128,6 +1139,65 @@ mod command_tests {
             assert_eq!(create.sandbox.init_arg, [flag]);
             assert_eq!(create.image.as_deref(), Some("false"));
         }
+    }
+
+    #[test]
+    fn agent_shorthand_and_run_forms_parse_equivalently() {
+        let short = Cli::try_parse_from([
+            "msb", "agent", "claude", "./proj", "--yolo", "--", "-p", "hi",
+        ])
+        .unwrap();
+        let Commands::Agent(short_args) = short.command else {
+            panic!("expected agent command");
+        };
+        assert!(short_args.command.is_none());
+        assert_eq!(
+            short_args.run.agent,
+            Some(agent::profile::AgentKind::Claude)
+        );
+        assert_eq!(short_args.run.paths, ["./proj"]);
+        assert!(short_args.run.yolo);
+        assert_eq!(short_args.run.args, ["-p", "hi"]);
+
+        let long = Cli::try_parse_from([
+            "msb", "agent", "run", "claude", "./proj", "--yolo", "--", "-p", "hi",
+        ])
+        .unwrap();
+        let Commands::Agent(long_args) = long.command else {
+            panic!("expected agent command");
+        };
+        let Some(agent::AgentCommands::Run(long_run)) = long_args.command else {
+            panic!("expected agent run subcommand");
+        };
+        assert_eq!(long_run.agent, Some(agent::profile::AgentKind::Claude));
+        assert_eq!(long_run.paths, ["./proj"]);
+        assert!(long_run.yolo);
+        assert_eq!(long_run.args, ["-p", "hi"]);
+
+        let agy = Cli::try_parse_from(["msb", "agent", "antigravity"]).unwrap();
+        let Commands::Agent(agy_args) = agy.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agy_args.run.agent, Some(agent::profile::AgentKind::Agy));
+    }
+
+    #[test]
+    fn agent_management_subcommands_classify_backend_and_catalog() {
+        for cmd in [
+            vec!["msb", "agent", "login", "claude"],
+            vec!["msb", "agent", "logout", "claude"],
+            vec!["msb", "agent", "status"],
+        ] {
+            let cli = Cli::try_parse_from(cmd).unwrap();
+            assert!(is_backend_independent_command(&cli.command));
+        }
+
+        let ls = Cli::try_parse_from(["msb", "agent", "ls", "--all"]).unwrap();
+        assert!(!is_backend_independent_command(&ls.command));
+        assert!(!requires_current_catalog(&ls.command));
+
+        let update = Cli::try_parse_from(["msb", "agent", "update", "opencode"]).unwrap();
+        assert!(requires_current_catalog(&update.command));
     }
 
     #[test]

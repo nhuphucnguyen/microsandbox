@@ -34,6 +34,20 @@ impl HostSecretStore {
         SecretStore::verify_user_reference(reference)
     }
 
+    /// Check whether a user-owned secret value is stored under `reference` without returning it.
+    ///
+    /// References starting with the reserved `msb-managed/` prefix are rejected.
+    pub fn exists(reference: &str) -> MicrosandboxResult<bool> {
+        SecretStore::verify_user_reference(reference)?;
+
+        let store = SecretStore::from_ambient()?;
+
+        store
+            .get(SecretNamespace::User, reference)
+            .map(|value| value.is_some())
+            .map_err(MicrosandboxError::Custom)
+    }
+
     /// Stores a secret value under an opaque user-owned reference.
     ///
     /// References starting with the reserved `msb-managed/` prefix are rejected.
@@ -95,5 +109,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(remove_err.contains("msb-managed/"));
+
+        assert!(HostSecretStore::exists("").is_err());
+        assert!(HostSecretStore::exists("bad\0reference").is_err());
+        let exists_err = HostSecretStore::exists("msb-managed/cat/owner/entry")
+            .unwrap_err()
+            .to_string();
+        assert!(exists_err.contains("msb-managed/"));
+    }
+
+    #[test]
+    fn exists_tracks_file_store_entries_without_returning_values() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = [super::super::backend::SECRET_STORE_ENV_VAR, "MSB_HOME"]
+            .map(|name| (name, std::env::var_os(name)));
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: the shared environment lock remains held during restoration.
+            unsafe {
+                for (name, value) in previous {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe {
+            std::env::set_var(super::super::backend::SECRET_STORE_ENV_VAR, "file");
+            std::env::set_var("MSB_HOME", dir.path());
+        }
+
+        let reference = "agent/test-provider";
+        assert!(!HostSecretStore::exists(reference).unwrap());
+
+        HostSecretStore::set(reference, "dummy-secret-value").unwrap();
+        assert!(HostSecretStore::exists(reference).unwrap());
+
+        HostSecretStore::remove(reference).unwrap();
+        assert!(!HostSecretStore::exists(reference).unwrap());
     }
 }

@@ -1,0 +1,129 @@
+---
+title: Agent commands
+"og:title": Microsandbox CLI agent commands
+sidebarTitle: "Agents"
+description: Run AI coding agents inside isolated local microVMs with host-stored credentials and cached templates.
+icon: "robot"
+---
+
+<Tooltip tip="Agent commands manage local microVMs only. Cloud sandboxes are not supported by msb agent in this release."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+`msb agent` runs AI coding agents (`claude`, `opencode`, `agy`/`antigravity`, and `shell`) in persistent, unprivileged microVMs backed by your project folder and cached template snapshots. Alias: `msb agents`.
+
+```bash Shell
+msb agent login claude
+cd my-project
+msb agent claude
+```
+
+The first launch prepares a cached template snapshot using the agent's official installer. Subsequent workspaces boot directly from that snapshot.
+
+## Launch an agent
+
+Use the short form or the explicit `run` subcommand — both accept identical arguments:
+
+```bash Shell
+msb agent claude                        # current directory mounted at /workspace
+msb agent run claude                    # equivalent explicit form
+msb agent opencode ~/proj ~/docs:ro     # workspace plus a read-only extra folder
+msb agent agy -- -p "fix the tests"     # arguments after -- go to the agent
+msb agent antigravity                   # alias for agy
+msb agent shell                         # plain bash in the same agent environment
+```
+
+Each agent and workspace pair reuses a single detached sandbox labeled with `agent.*`. Opening a second terminal for the same folder attaches to the running sandbox, and exiting one terminal does not stop the other.
+
+| Flag | Description |
+| --- | --- |
+| `--name <NAME>` | Override the auto-generated sandbox name to run multiple sandboxes on one workspace |
+| `-c, --cpus <N>` | Virtual CPUs (defaults to `2`) |
+| `-m, --memory <SIZE>` | Memory limit such as `2G` or `4G` (`4G` for `claude`/`agy`, `2G` for `opencode`/`shell`) |
+| `--idle-timeout <DURATION>` | Stop the detached sandbox after inactivity (default: `30m`) |
+| `--yolo` | Pass the agent's auto-approve flag (`--dangerously-skip-permissions` for `claude`/`agy`, `--auto` for `opencode`; no effect on `shell`) |
+| `--fresh` | Delete and recreate the sandbox (destroys in-guest conversations and logins) |
+| `-y, --yes` | Confirm destructive actions such as `--fresh` without prompting |
+| `--mirror-path` | Mount the workspace at its exact absolute host path instead of `/workspace` (Unix only) |
+| `--github` | Bind the stored `github` credential as `GH_TOKEN` and `GITHUB_TOKEN` |
+| `-q, --quiet` | Suppress progress output |
+
+<Accordion title="Workspace safety and permissions">
+
+Sandboxes run as non-root user `agent` (UID/GID `1000`). Workspace mounts use `uid=1000,gid=1000,host-perms=mirror` so guest-created files keep executable bits and normal permissions on the host.
+
+`msb agent` refuses to mount `/`, `$HOME`, or any parent of `$HOME` (resolved through symlinks).
+
+When `.git/hooks` already exists as a real directory at sandbox creation time, it is overlaid read-only so guest code cannot plant host-executed git hooks in that directory. If `.git/hooks` did not exist when the sandbox was created, it is not overlaid. Because `.git/config` remains writable, guest code could still set `core.hooksPath` to point at another directory inside the checkout — along with editing build scripts and project-level agent configuration — to influence later commands run on the host.
+
+On launch, `msb agent` copies only the host's effective `user.name` and `user.email` for the workspace into the guest user's `~/.gitconfig` if those keys are unset in the guest. Other host git settings (such as credential helpers, signing keys, and includes) are never copied.
+
+If the workspace is a linked git worktree (`.git` is a file pointing outside the mount), `msb agent` prints a warning because the gitdir lies outside `/workspace` and git commands fail inside the guest. Run `msb agent` from the main checkout instead, or mount the gitdir explicitly if needed.
+
+</Accordion>
+
+## Manage credentials
+
+Store API keys and subscription tokens in the host secret store with `msb agent login`. The guest receives placeholders (`$MSB_<VAR>`) instead of real values, and microsandbox's TLS proxy substitutes them only for the allowed destination host and credential header.
+
+```bash Shell
+msb agent login claude                  # paste token from `claude setup-token`
+msb agent login anthropic               # ANTHROPIC_API_KEY
+msb agent login openai                  # OPENAI_API_KEY
+msb agent login google                  # GEMINI_API_KEY
+msb agent login openrouter              # OPENROUTER_API_KEY
+msb agent login github                  # GH_TOKEN and GITHUB_TOKEN (bound only with --github)
+```
+
+Pass `--value-stdin` to read the credential from stdin without prompting:
+
+```bash Shell
+printf '%s' "$ANTHROPIC_API_KEY" | msb agent login anthropic --value-stdin
+```
+
+Inspect or remove stored credentials:
+
+```bash Shell
+msb agent status                        # shows stored / not stored (never prints values)
+msb agent status --format json          # structured status output
+msb agent logout claude                 # removes the stored credential
+```
+
+| Provider | Store reference | Guest env var(s) | Allowed host(s) | Header field |
+| --- | --- | --- | --- | --- |
+| `claude` | `agent/claude` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `authorization` |
+| `anthropic` | `agent/anthropic` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key` |
+| `openai` | `agent/openai` | `OPENAI_API_KEY` | `api.openai.com` | `authorization` |
+| `google` | `agent/google` | `GEMINI_API_KEY` | `generativelanguage.googleapis.com` | `x-goog-api-key` |
+| `openrouter` | `agent/openrouter` | `OPENROUTER_API_KEY` | `openrouter.ai` | `authorization` |
+| `github` | `agent/github` | `GH_TOKEN`, `GITHUB_TOKEN` | `api.github.com`, `github.com` | `authorization` |
+
+<Accordion title="Credential precedence, host env vars, and headless Linux">
+
+Host environment keys are never bound silently. When no primary credential is stored and a matching host variable is set, `msb agent` prints a one-line tip pointing to `msb agent login <provider>`.
+
+If both `claude` and `anthropic` credentials are stored, `msb agent claude` binds only the `claude` subscription token and prints a notice.
+
+If a credential is stored after a sandbox was created, re-attaching while stopped adds it automatically. If the sandbox is already running, stop it with `msb agent stop` and re-run `msb agent <agent>`.
+
+Without a host credential, the agent can still authenticate interactively inside the microVM. That in-agent login persists on that sandbox's disk and is readable by guest code. Host `~/.claude`, `~/.gemini`, and `~/.config` directories are never mounted into agent sandboxes.
+
+On headless Linux without a Secret Service daemon, set `MSB_SECRET_STORE=file` or configure `secrets.store` to `"file"` in `config.json`. See [Secret commands](/cli/secret-commands) for storage details.
+
+</Accordion>
+
+## Manage agent sandboxes and templates
+
+Lifecycle commands default to agent-managed sandboxes for the current directory and never modify sandboxes created outside `msb agent`.
+
+```bash Shell
+msb agent ls                            # agent sandboxes for current directory
+msb agent ls --all                      # all agent sandboxes
+msb agent ls --format json              # JSON output
+msb agent stop                          # stop sandbox(es) for current directory
+msb agent stop --name <NAME>            # stop one named agent sandbox
+msb agent stop --all                    # stop all agent sandboxes
+msb agent rm                            # remove sandbox(es) for current directory
+msb agent rm --force                    # force-kill running sandbox(es) before removal
+msb agent update claude                 # rebuild cached template snapshot for claude
+```
+
+`msb agent rm` and `msb agent <agent> --fresh` delete in-guest conversations and interactive logins stored on the sandbox's root disk.

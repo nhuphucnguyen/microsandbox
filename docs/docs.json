@@ -218,6 +218,7 @@
             "icon": "terminal",
             "pages": [
               "cli/overview",
+              "cli/agent-commands",
               "cli/configuration",
               "cli/sandbox-commands",
               "cli/snapshot-commands",
@@ -295,6 +296,7 @@
                 "expanded": false,
                 "icon": "robot",
                 "pages": [
+                  "how-to/agents/antigravity",
                   "how-to/agents/claude-code",
                   "how-to/agents/codex",
                   "how-to/agents/opencode",

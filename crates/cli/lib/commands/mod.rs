@@ -8,6 +8,7 @@ use crate::ui;
 // Exports
 //--------------------------------------------------------------------------------------------------
 
+pub mod agent;
 pub mod branch;
 pub mod check;
 pub mod common;

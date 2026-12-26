@@ -6,6 +6,10 @@ icon: "/images/recipes/agents/claude-code.svg"
 
 This guide installs a pinned Claude Code release inside a Node.js microVM and opens it in a project mounted from your host. Claude Code can edit the checkout directly, while its installation, authentication, settings, and sessions stay on the sandbox's root disk.
 
+<Tip>
+  For local workspaces, you can use the built-in launcher instead: store a token with `msb agent login claude` (or `msb agent login anthropic`) and run `msb agent claude` in your project directory. See [Agent commands](/cli/agent-commands).
+</Tip>
+
 ## Run Claude Code
 
 <Steps>

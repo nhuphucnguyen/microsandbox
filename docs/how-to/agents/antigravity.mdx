@@ -1,0 +1,47 @@
+---
+title: Antigravity CLI
+description: Run Google's Antigravity CLI (agy) against a project on your host
+icon: "robot"
+---
+
+Use `msb agent agy` (alias `msb agent antigravity`) to run Google's Antigravity CLI in an isolated local microVM with a cached template snapshot and non-root execution.
+
+## Quick start
+
+```bash Shell
+cd my-project
+msb agent agy
+```
+
+The first run builds a cached template snapshot using the official Linux installer (`https://antigravity.google/cli/install.sh`). Subsequent workspaces boot from that snapshot and mount the project at `/workspace`.
+
+## Authenticate
+
+### Gemini API key (host secret store)
+
+Store your Gemini API key on the host so the guest receives only a placeholder:
+
+```bash Shell
+msb agent login google
+msb agent agy -- -p "explain the test failure"
+```
+
+When the `google` credential is bound, `msb agent agy` seeds `/home/agent/.gemini/antigravity-cli/settings.json` with `{"modelProvider":"gemini"}` if no settings file exists yet.
+
+### Interactive account login
+
+Without a stored `google` credential, `msb agent agy` sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` so `agy login --no-browser` does not depend on a desktop D-Bus keyring inside the microVM.
+
+In-agent logins persist on that sandbox's disk and are readable by guest code. Host `~/.gemini` and host keyrings are never mounted into the sandbox.
+
+## Common flags
+
+```bash Shell
+msb agent agy ~/proj ~/docs:ro          # extra read-only folder at /workspaces/docs
+msb agent agy --yolo                    # pass --dangerously-skip-permissions
+msb agent agy --github                  # bind stored github credential
+msb agent agy -- -p "review src/lib.rs" # forward flags to agy
+msb agent update agy                    # rebuild the cached template snapshot
+```
+
+See [Agent commands](/cli/agent-commands) for the full command reference, workspace safety rules, and lifecycle commands.
