@@ -9,10 +9,13 @@ use crate::commands::common;
 //--------------------------------------------------------------------------------------------------
 
 pub mod auth;
+pub mod discuss;
 pub mod lifecycle;
 pub mod prepare;
 pub mod profile;
 pub mod run;
+pub mod send;
+pub mod state;
 pub mod workspace;
 
 //--------------------------------------------------------------------------------------------------
@@ -23,11 +26,11 @@ pub mod workspace;
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct AgentArgs {
-    /// Agent subcommand (`login`, `logout`, `status`, `ls`, `stop`, `rm`, `update`, `run`).
+    /// Agent subcommand (`run`, `send`, `discuss`, `login`, `logout`, `status`, `ls`, `stop`, `rm`, `update`).
     #[command(subcommand)]
     pub command: Option<AgentCommands>,
 
-    /// Shorthand launch arguments (`msb agent <agent> [WORKSPACE] [EXTRA...] [-- ARGS]`).
+    /// Shorthand launch arguments (`msb agent <agent[:name]> [WORKSPACE] [EXTRA...] [-- ARGS]`).
     #[command(flatten)]
     pub run: AgentRunArgs,
 }
@@ -37,6 +40,12 @@ pub struct AgentArgs {
 pub enum AgentCommands {
     /// Launch or re-attach an agent sandbox for a workspace.
     Run(AgentRunArgs),
+
+    /// Send one synchronous message to an agent sandbox and print its reply.
+    Send(send::SendArgs),
+
+    /// Run a bounded multi-round discussion between two agent sandboxes.
+    Discuss(discuss::DiscussArgs),
 
     /// Store a provider credential in the host secret store.
     Login(auth::LoginArgs),
@@ -65,17 +74,21 @@ pub enum AgentCommands {
 /// Arguments for launching or re-attaching an agent sandbox.
 #[derive(Debug, Default, Args)]
 pub struct AgentRunArgs {
-    /// Agent profile to run (`claude`, `opencode`, `agy`/`antigravity`, `shell`).
-    #[arg(value_enum)]
-    pub agent: Option<profile::AgentKind>,
+    /// Agent address (`claude`, `opencode`, `agy`/`antigravity`, `shell`, optionally `:name`).
+    #[arg(value_name = "AGENT[:NAME]")]
+    pub agent: Option<profile::AgentAddress>,
 
     /// Workspace directory followed by optional extra mounts (`PATH` or `PATH[:ro|:rw]`).
     #[arg(value_name = "PATH")]
     pub paths: Vec<String>,
 
-    /// Explicit sandbox name (allows multiple sandboxes for the same workspace).
+    /// Explicit sandbox name (cannot be combined with an address alias).
     #[arg(short = 'n', long)]
     pub name: Option<String>,
+
+    /// Mount the primary workspace read-only.
+    #[arg(long)]
+    pub read_only: bool,
 
     /// Number of virtual CPUs to allocate (defaults to agent profile).
     #[arg(short = 'c', long)]
@@ -134,7 +147,12 @@ pub fn is_backend_independent(args: &AgentArgs) -> bool {
 pub fn requires_current_catalog(args: &AgentArgs) -> bool {
     matches!(
         args.command,
-        None | Some(AgentCommands::Run(_) | AgentCommands::Update(_))
+        None | Some(
+            AgentCommands::Run(_)
+                | AgentCommands::Send(_)
+                | AgentCommands::Discuss(_)
+                | AgentCommands::Update(_)
+        )
     )
 }
 
@@ -147,6 +165,14 @@ pub async fn run(args: AgentArgs) -> anyhow::Result<()> {
         Some(AgentCommands::Run(run_args)) => {
             ensure_local_context()?;
             run::run(run_args).await
+        }
+        Some(AgentCommands::Send(send_args)) => {
+            ensure_local_context()?;
+            send::run_send(send_args).await
+        }
+        Some(AgentCommands::Discuss(discuss_args)) => {
+            ensure_local_context()?;
+            discuss::run_discuss(discuss_args).await
         }
         Some(AgentCommands::Ls(ls_args)) => {
             ensure_local_context()?;

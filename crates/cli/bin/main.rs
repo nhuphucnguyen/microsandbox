@@ -1151,10 +1151,7 @@ mod command_tests {
             panic!("expected agent command");
         };
         assert!(short_args.command.is_none());
-        assert_eq!(
-            short_args.run.agent,
-            Some(agent::profile::AgentKind::Claude)
-        );
+        assert_eq!(short_args.run.agent, Some("claude".parse().unwrap()));
         assert_eq!(short_args.run.paths, ["./proj"]);
         assert!(short_args.run.yolo);
         assert_eq!(short_args.run.args, ["-p", "hi"]);
@@ -1169,16 +1166,18 @@ mod command_tests {
         let Some(agent::AgentCommands::Run(long_run)) = long_args.command else {
             panic!("expected agent run subcommand");
         };
-        assert_eq!(long_run.agent, Some(agent::profile::AgentKind::Claude));
+        assert_eq!(long_run.agent, Some("claude".parse().unwrap()));
         assert_eq!(long_run.paths, ["./proj"]);
         assert!(long_run.yolo);
         assert_eq!(long_run.args, ["-p", "hi"]);
 
-        let agy = Cli::try_parse_from(["msb", "agent", "antigravity"]).unwrap();
+        let agy =
+            Cli::try_parse_from(["msb", "agent", "antigravity:rev-1", "--read-only"]).unwrap();
         let Commands::Agent(agy_args) = agy.command else {
             panic!("expected agent command");
         };
-        assert_eq!(agy_args.run.agent, Some(agent::profile::AgentKind::Agy));
+        assert_eq!(agy_args.run.agent, Some("agy:rev-1".parse().unwrap()));
+        assert!(agy_args.run.read_only);
     }
 
     #[test]
@@ -1198,6 +1197,48 @@ mod command_tests {
 
         let update = Cli::try_parse_from(["msb", "agent", "update", "opencode"]).unwrap();
         assert!(requires_current_catalog(&update.command));
+
+        let send = Cli::try_parse_from([
+            "msb",
+            "agent",
+            "send",
+            "claude:rev",
+            "--dir",
+            "./app",
+            "--session",
+            "s1",
+            "--new-session",
+            "--read-only",
+            "--format",
+            "json",
+            "--",
+            "-dash-message",
+        ])
+        .unwrap();
+        assert!(requires_current_catalog(&send.command));
+        let Commands::Agent(send_args) = send.command else {
+            panic!("expected agent command");
+        };
+        let Some(agent::AgentCommands::Send(s)) = send_args.command else {
+            panic!("expected send subcommand");
+        };
+        assert_eq!(s.agent, "claude:rev".parse().unwrap());
+        assert_eq!(s.message.as_deref(), Some("-dash-message"));
+        assert!(s.read_only && s.new_session);
+
+        let discuss = Cli::try_parse_from([
+            "msb",
+            "agent",
+            "discuss",
+            "claude:a",
+            "claude:b",
+            "review auth",
+            "--rounds",
+            "2",
+            "--read-only",
+        ])
+        .unwrap();
+        assert!(requires_current_catalog(&discuss.command));
     }
 
     #[test]

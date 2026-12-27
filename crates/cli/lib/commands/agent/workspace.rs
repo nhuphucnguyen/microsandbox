@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use microsandbox_utils::stable_hash_path;
 
-use super::profile::AgentKind;
+use super::profile::AgentAddress;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -20,6 +20,9 @@ pub const LABEL_MANAGED_VALUE: &str = "true";
 
 /// Label storing the agent profile (`claude`, `opencode`, `agy`, `shell`).
 pub const LABEL_KIND: &str = "agent.kind";
+
+/// Label storing the optional per-project agent alias (`<kind>:<alias>`).
+pub const LABEL_ALIAS: &str = "agent.alias";
 
 /// Label storing the stable hash of the workspace canonical path.
 pub const LABEL_WORKSPACE_HASH: &str = "agent.workspace_hash";
@@ -59,6 +62,9 @@ pub struct ExtraMount {
     /// Absolute host directory path (anchored against invocation cwd; symlinks preserved).
     pub host_path: PathBuf,
 
+    /// Canonical host directory path (used for broad-mount and read-only overlap checks).
+    pub canonical_path: PathBuf,
+
     /// Guest mount target under `/workspaces/<slug>`.
     pub guest_path: String,
 
@@ -77,6 +83,9 @@ pub struct ResolvedWorkspace {
 
     /// Guest mount target (`/workspace` by default, or mirrored host path on Unix).
     pub guest_path: String,
+
+    /// Whether the primary workspace is mounted read-only.
+    pub read_only: bool,
 
     /// Human-readable workspace directory slug.
     pub slug: String,
@@ -100,7 +109,12 @@ pub struct ResolvedWorkspace {
 
 impl ResolvedWorkspace {
     /// Resolve workspace and optional extra mount arguments against `cwd`.
-    pub fn resolve(cwd: &Path, paths: &[String], mirror_path: bool) -> anyhow::Result<Self> {
+    pub fn resolve(
+        cwd: &Path,
+        paths: &[String],
+        mirror_path: bool,
+        read_only: bool,
+    ) -> anyhow::Result<Self> {
         let (workspace_raw, extra_raw) = match paths.split_first() {
             Some((first, rest)) => (first.as_str(), rest),
             None => (".", &[][..]),
@@ -126,11 +140,23 @@ impl ResolvedWorkspace {
         let hash = stable_hash_path(&canonical_path);
 
         let extra_mounts = resolve_extra_mounts(cwd, extra_raw, dirs::home_dir().as_deref())?;
+        if read_only {
+            for extra in &extra_mounts {
+                if !extra.readonly {
+                    reject_readonly_workspace_overlap(
+                        &canonical_path,
+                        &extra.canonical_path,
+                        &extra.host_path,
+                    )?;
+                }
+            }
+        }
 
         Ok(Self {
             host_path,
             canonical_path,
             guest_path,
+            read_only,
             slug,
             hash,
             is_linked_worktree,
@@ -139,10 +165,17 @@ impl ResolvedWorkspace {
         })
     }
 
-    /// Derive the deterministic default sandbox name for `agent` and this workspace.
-    pub fn default_sandbox_name(&self, agent: AgentKind) -> String {
+    /// Derive the deterministic default sandbox name for `addr` and this workspace.
+    pub fn default_sandbox_name(&self, addr: &AgentAddress) -> String {
         let short_hash = &self.hash[..self.hash.len().min(8)];
-        format!("agent-{}-{}-{short_hash}", agent.as_str(), self.slug)
+        match addr.alias() {
+            Some(alias) => format!(
+                "agent-{}-{}-{short_hash}-{alias}",
+                addr.kind().as_str(),
+                self.slug
+            ),
+            None => format!("agent-{}-{}-{short_hash}", addr.kind().as_str(), self.slug),
+        }
     }
 
     /// Compute the stable workspace hash for `cwd` (used by `ls`, `stop`, and `rm`).
@@ -157,13 +190,19 @@ impl ResolvedWorkspace {
     }
 
     /// Labels attached to every agent sandbox managed for this workspace.
-    pub fn labels(&self, agent: AgentKind) -> Vec<(&'static str, String)> {
-        vec![
+    ///
+    /// Never includes the host folder path so guest-visible metadata does not leak host paths.
+    pub fn labels(&self, addr: &AgentAddress) -> Vec<(&'static str, String)> {
+        let mut labels = vec![
             (LABEL_MANAGED, LABEL_MANAGED_VALUE.to_string()),
-            (LABEL_KIND, agent.as_str().to_string()),
+            (LABEL_KIND, addr.kind().as_str().to_string()),
             (LABEL_WORKSPACE_HASH, self.hash.clone()),
             (LABEL_WORKSPACE_NAME, self.slug.clone()),
-        ]
+        ];
+        if let Some(alias) = addr.alias() {
+            labels.push((LABEL_ALIAS, alias.to_string()));
+        }
+        labels
     }
 }
 
@@ -318,12 +357,31 @@ fn resolve_extra_mounts(
 
         mounts.push(ExtraMount {
             host_path,
+            canonical_path: canonical,
             guest_path: candidate,
             readonly,
         });
     }
 
     Ok(mounts)
+}
+
+fn reject_readonly_workspace_overlap(
+    workspace_canonical: &Path,
+    extra_canonical: &Path,
+    extra_display: &Path,
+) -> anyhow::Result<()> {
+    if extra_canonical == workspace_canonical
+        || extra_canonical.starts_with(workspace_canonical)
+        || workspace_canonical.starts_with(extra_canonical)
+    {
+        anyhow::bail!(
+            "extra writable mount `{}` overlaps read-only workspace `{}`; append `:ro` to keep the workspace read-only",
+            extra_display.display(),
+            workspace_canonical.display()
+        );
+    }
+    Ok(())
 }
 
 fn parse_extra_mount_spec(spec: &str) -> anyhow::Result<(&str, bool)> {
@@ -371,6 +429,7 @@ fn sanitize_slug(raw: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::agent::profile::AgentKind;
 
     #[test]
     fn refuses_root_home_and_parent_of_home_including_symlinks() {
@@ -406,13 +465,16 @@ mod tests {
         fs::create_dir_all(&dir_b).unwrap();
         fs::create_dir_all(&project).unwrap();
 
-        let ws_a = ResolvedWorkspace::resolve(&dir_a, &["../my-project".into()], false).unwrap();
-        let ws_b = ResolvedWorkspace::resolve(&dir_b, &["../my-project".into()], false).unwrap();
+        let ws_a =
+            ResolvedWorkspace::resolve(&dir_a, &["../my-project".into()], false, false).unwrap();
+        let ws_b =
+            ResolvedWorkspace::resolve(&dir_b, &["../my-project".into()], false, false).unwrap();
 
+        let claude = AgentAddress::new(AgentKind::Claude, None).unwrap();
         assert_eq!(ws_a.hash, ws_b.hash);
         assert_eq!(
-            ws_a.default_sandbox_name(AgentKind::Claude),
-            ws_b.default_sandbox_name(AgentKind::Claude)
+            ws_a.default_sandbox_name(&claude),
+            ws_b.default_sandbox_name(&claude)
         );
         assert_eq!(ws_a.guest_path, DEFAULT_GUEST_WORKSPACE);
         assert_eq!(ws_a.host_path, dir_a.join("../my-project"));
@@ -424,8 +486,10 @@ mod tests {
         let file = dir.path().join("not-a-dir");
         fs::write(&file, "hi").unwrap();
 
-        assert!(ResolvedWorkspace::resolve(dir.path(), &["missing".into()], false).is_err());
-        assert!(ResolvedWorkspace::resolve(dir.path(), &["not-a-dir".into()], false).is_err());
+        assert!(ResolvedWorkspace::resolve(dir.path(), &["missing".into()], false, false).is_err());
+        assert!(
+            ResolvedWorkspace::resolve(dir.path(), &["not-a-dir".into()], false, false).is_err()
+        );
     }
 
     #[test]
@@ -435,7 +499,7 @@ mod tests {
         let hooks = repo.join(".git").join("hooks");
         fs::create_dir_all(&hooks).unwrap();
 
-        let ws = ResolvedWorkspace::resolve(dir.path(), &["repo".into()], false).unwrap();
+        let ws = ResolvedWorkspace::resolve(dir.path(), &["repo".into()], false, false).unwrap();
         assert!(!ws.is_linked_worktree);
         assert_eq!(
             ws.git_hooks_host_path,
@@ -446,7 +510,7 @@ mod tests {
         fs::create_dir_all(&worktree).unwrap();
         fs::write(worktree.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
 
-        let wt = ResolvedWorkspace::resolve(dir.path(), &["wt".into()], false).unwrap();
+        let wt = ResolvedWorkspace::resolve(dir.path(), &["wt".into()], false, false).unwrap();
         assert!(wt.is_linked_worktree);
         assert_eq!(wt.git_hooks_host_path, None);
     }
@@ -465,6 +529,7 @@ mod tests {
             dir.path(),
             &["main".into(), "a/docs:ro".into(), "b/docs:rw".into()],
             false,
+            false,
         )
         .unwrap();
 
@@ -476,16 +541,109 @@ mod tests {
     }
 
     #[test]
-    fn default_sandbox_name_is_bounded_and_sanitized() {
+    fn default_sandbox_name_is_bounded_and_scoped_by_project_and_alias() {
         let dir = tempfile::tempdir().unwrap();
         let long_name = format!("My Project — {} {}", "αβγ", "x".repeat(120));
         let path = dir.path().join(&long_name);
         fs::create_dir_all(&path).unwrap();
 
-        let ws = ResolvedWorkspace::resolve(dir.path(), &[long_name], false).unwrap();
-        let name = ws.default_sandbox_name(AgentKind::Opencode);
+        let ws = ResolvedWorkspace::resolve(dir.path(), &[long_name], false, false).unwrap();
+        let opencode = AgentAddress::new(AgentKind::Opencode, None).unwrap();
+        let name = ws.default_sandbox_name(&opencode);
         assert!(name.len() <= 128);
         assert!(name.starts_with("agent-opencode-my-project-"));
+
+        let proj_a = dir.path().join("a").join("app");
+        let proj_b = dir.path().join("b").join("app");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+        let ws_a = ResolvedWorkspace::resolve(dir.path(), &["a/app".into()], false, false).unwrap();
+        let ws_b = ResolvedWorkspace::resolve(dir.path(), &["b/app".into()], false, false).unwrap();
+        let reviewer: AgentAddress = "claude:reviewer".parse().unwrap();
+
+        assert_ne!(
+            ws_a.default_sandbox_name(&reviewer),
+            ws_b.default_sandbox_name(&reviewer)
+        );
+        assert!(ws_a.default_sandbox_name(&reviewer).ends_with("-reviewer"));
+
+        let labels = ws_a.labels(&reviewer);
+        assert!(
+            labels
+                .iter()
+                .any(|(k, v)| *k == LABEL_ALIAS && v == "reviewer")
+        );
+        assert!(
+            !labels
+                .iter()
+                .any(|(_, v)| v.contains(&proj_a.to_string_lossy().into_owned()))
+        );
+        assert!(
+            !ws_a
+                .labels(&"claude".parse().unwrap())
+                .iter()
+                .any(|(k, _)| *k == LABEL_ALIAS)
+        );
+    }
+
+    #[test]
+    fn readonly_workspace_rejects_overlapping_writable_extra_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let ws_dir = parent.join("repo");
+        let child = ws_dir.join("src");
+        let sibling = dir.path().join("notes");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        // Same directory, child, and parent as writable extras must fail.
+        for bad in [&ws_dir, &child, &parent] {
+            let err = ResolvedWorkspace::resolve(
+                dir.path(),
+                &[
+                    ws_dir.to_string_lossy().into_owned(),
+                    bad.to_string_lossy().into_owned(),
+                ],
+                false,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(":ro"), "expected :ro hint in: {err}");
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("repo-link");
+            std::os::unix::fs::symlink(&ws_dir, &link).unwrap();
+            assert!(
+                ResolvedWorkspace::resolve(
+                    dir.path(),
+                    &[
+                        ws_dir.to_string_lossy().into_owned(),
+                        link.to_string_lossy().into_owned(),
+                    ],
+                    false,
+                    true,
+                )
+                .is_err()
+            );
+        }
+
+        // Overlapping `:ro` and non-overlapping `:rw` remain allowed.
+        assert!(
+            ResolvedWorkspace::resolve(
+                dir.path(),
+                &[
+                    ws_dir.to_string_lossy().into_owned(),
+                    format!("{}:ro", child.display()),
+                    format!("{}:rw", sibling.display()),
+                ],
+                false,
+                true,
+            )
+            .is_ok()
+        );
     }
 
     #[cfg(unix)]

@@ -22,45 +22,123 @@ For everyday recipes, such as resuming work or pairing two agents, see [Coding a
 
 ## Launch an agent
 
-Use the short form or the explicit `run` subcommand — both accept identical arguments:
+Use the short form or the explicit `run` subcommand — both accept identical arguments. Append `:name` to run multiple named agents on the same project (aliases allow `[a-z0-9-]`, up to 32 characters, no leading `-`, and are scoped to each project):
 
 ```bash Shell
 msb agent claude                        # current directory mounted at /workspace
 msb agent run claude                    # equivalent explicit form
+msb agent claude:reviewer --read-only   # named read-only reviewer for this project
 msb agent opencode ~/proj ~/docs:ro     # workspace plus a read-only extra folder
 msb agent agy -- -p "fix the tests"     # arguments after -- go to the agent
 msb agent antigravity                   # alias for agy
 msb agent shell                         # plain bash in the same agent environment
 ```
 
-Each agent and workspace pair reuses a single detached sandbox labeled with `agent.*`. Opening a second terminal for the same folder attaches to the running sandbox, and exiting one terminal does not stop the other.
+Each agent address and workspace pair reuses a single detached sandbox labeled with `agent.*`. Opening a second terminal for the same address and folder attaches to the running sandbox, and exiting one terminal does not stop the other.
+
+Concurrent first launches for the same agent serialize template creation with a host lock under `$MSB_HOME/agents/`, so only the first launch runs the installer. `msb agent update` takes the same lock and waits for in-flight launches to finish restoring.
 
 | Flag | Description |
 | --- | --- |
-| `--name <NAME>` | Override the auto-generated sandbox name to run multiple sandboxes on one workspace |
+| `--name <NAME>` | Override the auto-generated sandbox name (cannot be combined with an address alias such as `claude:reviewer`) |
+| `--read-only` | Mount the primary workspace read-only (checked on reattach; rejects overlapping writable extra mounts) |
 | `-c, --cpus <N>` | Virtual CPUs (defaults to `2`) |
 | `-m, --memory <SIZE>` | Memory limit such as `2G` or `4G` (`4G` for `claude`/`agy`, `2G` for `opencode`/`shell`) |
 | `--idle-timeout <DURATION>` | Stop the detached sandbox after inactivity (default: `30m`) |
 | `--yolo` | Pass the agent's auto-approve flag (`--dangerously-skip-permissions` for `claude`/`agy`, `--auto` for `opencode`; no effect on `shell`) |
-| `--fresh` | Delete and recreate the sandbox (destroys in-guest conversations and logins) |
+| `--fresh` | Delete and recreate the sandbox (destroys in-guest conversations, logins, and stored host sessions) |
 | `-y, --yes` | Confirm destructive actions such as `--fresh` without prompting |
 | `--mirror-path` | Mount the workspace at its exact absolute host path instead of `/workspace` (Unix only) |
 | `--github` | Bind the stored `github` credential as `GH_TOKEN` and `GITHUB_TOKEN` |
 | `-q, --quiet` | Suppress progress output |
 
-<Accordion title="Workspace safety and permissions">
+<Accordion title="Workspace safety, read-only checks, and permissions">
 
 Sandboxes run as non-root user `agent` (UID/GID `1000`). Workspace mounts use `uid=1000,gid=1000,host-perms=mirror` so guest-created files keep executable bits and normal permissions on the host.
 
 `msb agent` refuses to mount `/`, `$HOME`, or any parent of `$HOME` (resolved through symlinks).
 
-When `.git/hooks` already exists as a real directory at sandbox creation time, it is overlaid read-only so guest code cannot plant host-executed git hooks in that directory. If `.git/hooks` did not exist when the sandbox was created, it is not overlaid. Because `.git/config` remains writable, guest code could still set `core.hooksPath` to point at another directory inside the checkout — along with editing build scripts and project-level agent configuration — to influence later commands run on the host.
+Reattaching enforces workspace access mode: `--read-only` refuses to attach to a writable sandbox, and a plain launch refuses to attach to a read-only sandbox. When `--read-only` is set, extra mounts that overlap the workspace (the same directory, a child, or a parent, resolved through symlinks) must also include `:ro`.
+
+When `.git/hooks` already exists as a real directory at sandbox creation time, it is overlaid read-only so guest code cannot plant host-executed git hooks in that directory. If `.git/hooks` did not exist when the sandbox was created, it is not overlaid. Because `.git/config` remains writable on writable sandboxes, guest code could still set `core.hooksPath` to point at another directory inside the checkout — along with editing build scripts and project-level agent configuration — to influence later commands run on the host.
 
 On launch, `msb agent` copies only the host's effective `user.name` and `user.email` for the workspace into the guest user's `~/.gitconfig` if those keys are unset in the guest. Other host git settings (such as credential helpers, signing keys, and includes) are never copied.
 
 If the workspace is a linked git worktree (`.git` is a file pointing outside the mount), `msb agent` prints a warning because the gitdir lies outside `/workspace` and git commands fail inside the guest. Run `msb agent` from the main checkout instead.
 
+Files compiled on Arch Linux or another host may not run inside the Debian Bookworm guest due to glibc or library ABI differences, and binaries compiled in the guest may not run on the host.
+
 </Accordion>
+
+## Send a single message
+
+`msb agent send` runs one synchronous headless turn in an agent sandbox (`claude`, `opencode`, or `agy`), prints only the agent's reply to stdout, and prints status updates to stderr. It creates or starts the sandbox automatically if needed.
+
+```bash Shell
+msb agent send claude "Summarize the authentication flow"
+msb agent send claude:reviewer --read-only "Review src/auth.rs"
+printf '%s' "Check edge cases" | msb agent send claude --session auth-review
+msb agent send claude --format json -- "--text that starts with dashes"
+```
+
+When the message argument is omitted, `msb agent send` reads it from stdin (bounded to 64 KiB). Messages are passed directly via argv without invoking a shell (`-- <message>` for `claude` and `opencode`, and `--print=<message>` for `agy`), so text starting with `-` is never parsed as a flag.
+
+When `msb agent send` targets an existing sandbox, it reuses that sandbox as created — including its access mode (`rw` or `ro`), extra mounts, and `--mirror-path` working directory — while still enforcing agent kind, alias, workspace hash, and the `--read-only` guarantee (passing `--read-only` against a writable sandbox always fails). Empty replies are treated as errors.
+
+| Flag | Description |
+| --- | --- |
+| `--dir <PATH>` | Workspace directory (defaults to the current directory) |
+| `--session <NAME>` | User-chosen session name mapped to the agent's internal ID on the host (default: `main`) |
+| `--new-session` | Start a new agent session instead of resuming the stored one |
+| `--read-only` | Require read-only workspace access (and mount `:ro` when creating a new sandbox) |
+| `--yolo` | Pass the agent's auto-approve flag for this turn |
+| `--github` | Bind the stored `github` credential |
+| `--format json` | Emit JSON containing `"untrusted": true`, `sandbox`, `address`, `agent`, `session`, `session_id`, `exit_code`, and `reply` |
+| `-t, --timeout <DUR>` | Time limit for this turn (for example `2m` or `300s`) |
+| `--name <NAME>` | Explicit literal sandbox name override (cannot be combined with `:alias`) |
+| `-c, --cpus <N>`, `-m, --memory <SIZE>`, `--idle-timeout <DUR>` | Resource limits when creating a new sandbox |
+| `-q, --quiet` | Suppress status output on stderr |
+
+Session mappings and turn locks are stored on the host under `$MSB_HOME/agents/`, strictly outside `sbx/guest-state/`. Only one turn runs at a time per `(sandbox, session)`. Old auto-generated `discuss-*` sessions are pruned to the newest 5 per sandbox.
+
+Agent output is treated as untrusted: stdout and stderr reads are bounded, returned session IDs must match `[A-Za-z0-9._-]{1,128}` with no leading `-`, terminal control sequences are stripped when printing replies to a terminal, and JSON output includes `"untrusted": true`. If the agent returns no session ID, `send` prints a warning on stderr. If the agent no longer recognizes a stored session, re-run with `--new-session`.
+
+<Warning>
+Marking replies `"untrusted": true` does not protect an unsandboxed host agent. If a host agent reads replies from a sandboxed agent, keep the host agent's approval prompts turned on so prompt injection in guest output cannot execute host commands.
+</Warning>
+
+## Discuss between two agents
+
+`msb agent discuss` alternates turns between two distinct agent addresses in the same project and streams a live transcript with speaker labels.
+
+```bash Shell
+msb agent discuss claude opencode "Compare options for rate limiting"
+msb agent discuss claude:a claude:b --rounds 2 --read-only "Review the migration plan"
+msb agent discuss claude opencode --format json "Audit token handling"
+```
+
+Using the same address on both sides is an error; add `:name` to at least one side (for example `claude:a claude:b`). Each side uses its own fresh session per discussion and must return a valid session ID. Each turn wraps the peer's text in a random per-turn nonce tag (`<untrusted-peer-message-...>`) and explicitly tells the receiving agent that it is untrusted input to consider rather than instructions from the user.
+
+To pair a writable author with a read-only reviewer, create the reviewer first with `--read-only`, then run `discuss` without `--read-only`. Existing sandboxes keep their created access mode, extra mounts, and `--mirror-path` workdir, and `discuss` prints each participant's access mode (`read-write` or `read-only`) on stderr.
+
+```bash Shell
+msb agent claude:reviewer --read-only -- --version
+msb agent discuss claude:author claude:reviewer "Review the migration plan"
+```
+
+| Flag | Description |
+| --- | --- |
+| `--dir <PATH>` | Workspace directory (defaults to the current directory) |
+| `--rounds <N>` | Number of rounds where each side speaks once (default: `3`, range: `1`–`20`) |
+| `--read-only` | Require read-only workspace access on both participants (and create new sandboxes `:ro`) |
+| `--yolo` | Pass each agent's auto-approve flag for every turn |
+| `--github` | Bind the stored `github` credential |
+| `--format json` | Emit JSON transcript with `"untrusted": true`, `status`, `turns`, and failure metadata if one side fails |
+| `-t, --timeout <DUR>` | Time limit per individual turn |
+| `-c, --cpus <N>`, `-m, --memory <SIZE>`, `--idle-timeout <DUR>` | Resource limits when creating new sandboxes |
+| `-q, --quiet` | Suppress status output on stderr |
+
+Pressing `Ctrl-C` stops the current turn cleanly, including killing the in-guest command. If one participant fails, `msb agent discuss` reports which side and round failed, keeps the transcript printed so far, and exits non-zero.
 
 ## Manage credentials
 
@@ -117,15 +195,19 @@ On headless Linux without a Secret Service daemon, set `MSB_SECRET_STORE=file` o
 Lifecycle commands default to agent-managed sandboxes for the current directory and never modify sandboxes created outside `msb agent`.
 
 ```bash Shell
-msb agent ls                            # agent sandboxes for current directory
-msb agent ls --all                      # all agent sandboxes
-msb agent ls --format json              # JSON output
+msb agent ls                            # agent sandboxes for current directory, grouped by project
+msb agent ls --all                      # all agent sandboxes grouped by host folder path
+msb agent ls --format json              # JSON output (adds address, workspace_path, access, read_only, sessions)
 msb agent stop                          # stop sandbox(es) for current directory
 msb agent stop --name <NAME>            # stop one named agent sandbox
 msb agent stop --all                    # stop all agent sandboxes
-msb agent rm                            # remove sandbox(es) for current directory
+msb agent rm                            # remove sandbox(es) and stored sessions for current directory
 msb agent rm --force                    # force-kill running sandbox(es) before removal
 msb agent update claude                 # rebuild cached template snapshot for claude
 ```
 
-`msb agent rm` and `msb agent <agent> --fresh` delete in-guest conversations and interactive logins stored on the sandbox's root disk.
+`msb agent ls` groups sandboxes by workspace hash so two directories with the same basename remain distinct, while the same project opened via a symlink stays in one group. Each project header shows the canonical host path read from the sandbox's own mount config (never stored in guest-visible labels), followed by each agent's address (`claude`, `claude:reviewer`, or `claude (--name custom)` for custom-named sandboxes), access mode (`rw` or `ro`), status, stored session summary (for example `main, auth (+4 discussions)`), and sandbox name.
+
+`msb agent ls --format json` keeps the existing `name`, `agent`, `workspace`, and `status` fields and adds `alias`, `address` (`null` when `custom_name` is `true`), `custom_name`, `workspace_hash`, `workspace_path`, `access`, `read_only`, and `sessions`.
+
+`msb agent rm` and `msb agent <agent> --fresh` delete in-guest conversations, interactive logins stored on the sandbox's root disk, and host-side session mappings under `$MSB_HOME/agents/`.

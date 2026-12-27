@@ -18,12 +18,13 @@ use crate::ui;
 use super::AgentRunArgs;
 use super::prepare;
 use super::profile::{
-    AGENT_GID, AGENT_HOME, AGENT_UID, AGENT_USER, AgentKind, BoundSecret, ProviderKind,
-    resolve_secrets_for_agent,
+    AGENT_GID, AGENT_HOME, AGENT_UID, AGENT_USER, AgentAddress, AgentKind, BoundSecret,
+    ProviderKind, resolve_secrets_for_agent,
 };
+use super::state::{self, ShutdownSignal};
 use super::workspace::{
-    LABEL_KIND, LABEL_MANAGED, LABEL_MANAGED_VALUE, LABEL_WORKSPACE_HASH, LABEL_WORKSPACE_NAME,
-    ResolvedWorkspace,
+    DEFAULT_GUEST_WORKSPACE, LABEL_ALIAS, LABEL_KIND, LABEL_MANAGED, LABEL_MANAGED_VALUE,
+    LABEL_WORKSPACE_HASH, LABEL_WORKSPACE_NAME, ResolvedWorkspace,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -33,123 +34,354 @@ use super::workspace::{
 const DEFAULT_IDLE_TIMEOUT: &str = "30m";
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Policy controlling how existing sandboxes are validated on reattach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReattachMode {
+    /// Interactive launch: require exact access, workdir, and extra-mount equality.
+    Strict,
+
+    /// `send` / `discuss`: reuse an existing sandbox as it was created while still
+    /// enforcing kind, alias, workspace hash, and the `--read-only` guarantee.
+    ExistingAsCreated,
+}
+
+/// Options for creating or re-attaching an agent-managed sandbox.
+pub struct EnsureSandboxOptions<'a> {
+    /// Parsed agent address (`<kind>` or `<kind>:<alias>`).
+    pub address: &'a AgentAddress,
+
+    /// Workspace directory followed by optional extra mounts (`PATH[:ro|:rw]`).
+    pub paths: &'a [String],
+
+    /// Optional explicit sandbox name override (cannot be combined with an alias).
+    pub name: Option<&'a str>,
+
+    /// Desired vCPU count on creation.
+    pub cpus: Option<u8>,
+
+    /// Desired memory string (e.g. `2G`, `512M`) on creation.
+    pub memory: Option<&'a str>,
+
+    /// Desired idle timeout string (e.g. `30m`) on creation.
+    pub idle_timeout: Option<&'a str>,
+
+    /// Mount the primary workspace at its exact host path (Unix only).
+    pub mirror_path: bool,
+
+    /// Mount the primary workspace read-only.
+    pub read_only: bool,
+
+    /// Bind the stored `github` credential.
+    pub github: bool,
+
+    /// Destroy and recreate an existing sandbox.
+    pub fresh: bool,
+
+    /// Confirm destructive actions (`--fresh`) without prompting.
+    pub yes: bool,
+
+    /// Suppress progress output.
+    pub quiet: bool,
+
+    /// Warn about launch-only flags ignored on reattach.
+    pub warn_ignored_flags: bool,
+
+    /// Reattach validation mode.
+    pub reattach_mode: ReattachMode,
+
+    /// Long-lived Ctrl-C listener shared across setup and execution.
+    pub shutdown: &'a ShutdownSignal,
+}
+
+/// A running, detached, seeded agent sandbox ready for `run`, `send`, or `discuss`.
+pub struct EnsuredSandbox {
+    /// Connected SDK sandbox handle (detached).
+    pub sandbox: Sandbox,
+
+    /// Sandbox name.
+    pub name: String,
+
+    /// Resolved workspace metadata.
+    pub workspace: ResolvedWorkspace,
+
+    /// Effective guest working directory of the running sandbox.
+    pub effective_workdir: String,
+
+    /// Effective primary-workspace read-only state of the running sandbox.
+    pub effective_read_only: bool,
+
+    /// Resolved host-stored secret bindings.
+    pub bindings: Vec<BoundSecret>,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
 /// Launch or re-attach an agent sandbox for the requested workspace.
 pub async fn run(args: AgentRunArgs) -> anyhow::Result<()> {
-    let agent = args.agent.ok_or_else(|| {
+    let address = args.agent.clone().ok_or_else(|| {
         anyhow::anyhow!("missing agent name; expected one of: claude, opencode, agy, shell")
     })?;
-    let cwd = std::env::current_dir()?;
-    let workspace = ResolvedWorkspace::resolve(&cwd, &args.paths, args.mirror_path)?;
+    let shutdown = ShutdownSignal::install();
+    let ensured = match ensure_agent_sandbox(EnsureSandboxOptions {
+        address: &address,
+        paths: &args.paths,
+        name: args.name.as_deref(),
+        cpus: args.cpus,
+        memory: args.memory.as_deref(),
+        idle_timeout: args.idle_timeout.as_deref(),
+        mirror_path: args.mirror_path,
+        read_only: args.read_only,
+        github: args.github,
+        fresh: args.fresh,
+        yes: args.yes,
+        quiet: args.quiet,
+        warn_ignored_flags: !args.quiet && !args.fresh,
+        reattach_mode: ReattachMode::Strict,
+        shutdown: &shutdown,
+    })
+    .await
+    {
+        Ok(ensured) => ensured,
+        Err(error) if state::is_interrupted(&error) => {
+            if !args.quiet {
+                eprintln!("Interrupted.");
+            }
+            std::process::exit(130);
+        }
+        Err(error) => return Err(error),
+    };
 
-    if workspace.is_linked_worktree && !args.quiet {
+    match run_agent_command(
+        &ensured.sandbox,
+        address.kind(),
+        &ensured.workspace,
+        &ensured.bindings,
+        &args,
+        &shutdown,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) if state::is_interrupted(&error) => {
+            if !args.quiet {
+                eprintln!("Interrupted.");
+            }
+            std::process::exit(130);
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Ensure an agent-managed sandbox exists, is running, detached, and seeded.
+pub async fn ensure_agent_sandbox(
+    opts: EnsureSandboxOptions<'_>,
+) -> anyhow::Result<EnsuredSandbox> {
+    opts.shutdown.check_cancelled()?;
+    reject_alias_with_name(opts.address, opts.name)?;
+
+    let agent = opts.address.kind();
+    let cwd = std::env::current_dir()?;
+    let workspace = ResolvedWorkspace::resolve(&cwd, opts.paths, opts.mirror_path, opts.read_only)?;
+
+    if workspace.is_linked_worktree && !opts.quiet {
         ui::warn(
             "workspace `.git` is a file (linked git worktree); its gitdir lies outside the mounted folder, so git commands may fail inside the guest",
         );
     }
 
-    let name = args
+    let name = opts
         .name
-        .clone()
-        .unwrap_or_else(|| workspace.default_sandbox_name(agent));
-    let idle_timeout_raw = args.idle_timeout.as_deref().unwrap_or(DEFAULT_IDLE_TIMEOUT);
+        .map(str::to_string)
+        .unwrap_or_else(|| workspace.default_sandbox_name(opts.address));
+    let idle_timeout_raw = opts.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
     let idle_timeout = Duration::from_secs(common::parse_duration_secs(idle_timeout_raw)?);
-    let memory_mib = match &args.memory {
+    let memory_mib = match opts.memory {
         Some(raw) => ui::parse_size_mib(raw).map_err(anyhow::Error::msg)?,
         None => agent.default_memory_mib(),
     };
-    let cpus = args.cpus.unwrap_or_else(|| agent.default_cpus());
-    let bindings = resolve_secrets_for_agent(agent, args.github, args.quiet)?;
+    let cpus = opts.cpus.unwrap_or_else(|| agent.default_cpus());
+    let bindings = resolve_secrets_for_agent(agent, opts.github, opts.quiet)?;
 
-    let existing = match common::sandbox_record(&name).await {
+    let existing = match state::race_cancel(opts.shutdown, async {
+        common::sandbox_record(&name)
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    {
         Ok(handle) => Some(handle),
-        Err(MicrosandboxError::SandboxNotFound(_)) => None,
-        Err(error) => return Err(error.into()),
+        Err(error) if state::is_interrupted(&error) => return Err(error),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<MicrosandboxError>(),
+                Some(MicrosandboxError::SandboxNotFound(_))
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
     };
 
-    if let Some(handle) = existing {
+    let (sandbox, effective_workdir, effective_read_only, created_fresh) = if let Some(handle) =
+        existing
+    {
         if !is_agent_managed(&handle) {
             anyhow::bail!(
                 "sandbox `{name}` already exists and is not managed by `msb agent`; pick another `--name`"
             );
         }
 
-        if args.fresh {
+        if opts.fresh {
             // Confirm first, then prepare the replacement template BEFORE removing
             // the existing sandbox so a failed installer never deletes conversations.
-            confirm_fresh(&name, args.yes)?;
-            let checkpoint = prepare::ensure_template(agent, args.quiet).await?;
-            remove_sandbox_for_fresh(&name, &handle, args.quiet).await?;
+            confirm_fresh(&name, opts.yes)?;
+            let template_lease = prepare::ensure_template(agent, opts.quiet, opts.shutdown).await?;
+            opts.shutdown.check_cancelled()?;
+            remove_sandbox_for_fresh(&name, &handle, opts.quiet).await?;
             let sandbox = create_from_template(
                 &name,
-                agent,
+                opts.address,
                 &workspace,
-                &checkpoint,
+                &template_lease.checkpoint,
                 cpus,
                 memory_mib,
                 idle_timeout,
                 &bindings,
-                args.quiet,
+                opts.quiet,
+                opts.shutdown,
             )
             .await?;
-            return run_agent_command(&sandbox, agent, &workspace, &bindings, &args).await;
-        }
-
-        let handle = wait_while_starting(&name).await?;
-        if !is_agent_managed(&handle) {
-            anyhow::bail!(
-                "sandbox `{name}` already exists and is not managed by `msb agent`; pick another `--name`"
-            );
-        }
-        let config = handle.config()?;
-        validate_reattach_config(&name, &config, agent, &workspace)?;
-        if !args.quiet {
-            warn_ignored_reattach_flags(&name, &args);
-        }
-        verify_stored_secrets_exist(&name, agent, &config, handle.status_snapshot())?;
-
-        let sandbox = reattach_existing(handle, agent, &bindings, args.quiet).await?;
-        return run_agent_command(&sandbox, agent, &workspace, &bindings, &args).await;
-    }
-
-    let checkpoint = prepare::ensure_template(agent, args.quiet).await?;
-    let sandbox = match create_from_template(
-        &name,
-        agent,
-        &workspace,
-        &checkpoint,
-        cpus,
-        memory_mib,
-        idle_timeout,
-        &bindings,
-        args.quiet,
-    )
-    .await
-    {
-        Ok(sandbox) => sandbox,
-        Err(error) if is_sandbox_already_exists(&error) => {
-            // Another terminal created the workspace sandbox concurrently;
-            // re-read its record and follow the normal checked re-attach path.
-            let handle = wait_while_starting(&name).await?;
+            (
+                sandbox,
+                workspace.guest_path.clone(),
+                workspace.read_only,
+                true,
+            )
+        } else {
+            let handle = wait_while_starting(&name, opts.shutdown).await?;
             if !is_agent_managed(&handle) {
                 anyhow::bail!(
                     "sandbox `{name}` already exists and is not managed by `msb agent`; pick another `--name`"
                 );
             }
             let config = handle.config()?;
-            validate_reattach_config(&name, &config, agent, &workspace)?;
-            if !args.quiet {
-                warn_ignored_reattach_flags(&name, &args);
+            let (existing_workdir, existing_ro) = validate_reattach_config(
+                &name,
+                &config,
+                opts.address,
+                &workspace,
+                opts.name.is_some(),
+                opts.reattach_mode,
+            )?;
+            if opts.warn_ignored_flags {
+                let ignored = ignored_reattach_flags(opts.cpus, opts.memory, opts.idle_timeout);
+                if !ignored.is_empty() {
+                    ui::warn(&format!(
+                        "sandbox `{name}` already exists; ignoring {} (pass `--fresh` to recreate with new settings)",
+                        ignored.join(", ")
+                    ));
+                }
             }
             verify_stored_secrets_exist(&name, agent, &config, handle.status_snapshot())?;
-            reattach_existing(handle, agent, &bindings, args.quiet).await?
+            let sandbox =
+                reattach_existing(handle, agent, &bindings, opts.quiet, opts.shutdown).await?;
+            (sandbox, existing_workdir, existing_ro, false)
         }
-        Err(error) => return Err(error),
+    } else {
+        let template_lease = prepare::ensure_template(agent, opts.quiet, opts.shutdown).await?;
+        match create_from_template(
+            &name,
+            opts.address,
+            &workspace,
+            &template_lease.checkpoint,
+            cpus,
+            memory_mib,
+            idle_timeout,
+            &bindings,
+            opts.quiet,
+            opts.shutdown,
+        )
+        .await
+        {
+            Ok(sandbox) => (
+                sandbox,
+                workspace.guest_path.clone(),
+                workspace.read_only,
+                true,
+            ),
+            Err(error) if is_sandbox_already_exists(&error) => {
+                // Another terminal created the workspace sandbox concurrently;
+                // re-read its record and follow the normal checked re-attach path.
+                drop(template_lease);
+                let handle = wait_while_starting(&name, opts.shutdown).await?;
+                if !is_agent_managed(&handle) {
+                    anyhow::bail!(
+                        "sandbox `{name}` already exists and is not managed by `msb agent`; pick another `--name`"
+                    );
+                }
+                let config = handle.config()?;
+                let (existing_workdir, existing_ro) = validate_reattach_config(
+                    &name,
+                    &config,
+                    opts.address,
+                    &workspace,
+                    opts.name.is_some(),
+                    opts.reattach_mode,
+                )?;
+                if opts.warn_ignored_flags {
+                    let ignored = ignored_reattach_flags(opts.cpus, opts.memory, opts.idle_timeout);
+                    if !ignored.is_empty() {
+                        ui::warn(&format!(
+                            "sandbox `{name}` already exists; ignoring {} (pass `--fresh` to recreate with new settings)",
+                            ignored.join(", ")
+                        ));
+                    }
+                }
+                verify_stored_secrets_exist(&name, agent, &config, handle.status_snapshot())?;
+                let sandbox =
+                    reattach_existing(handle, agent, &bindings, opts.quiet, opts.shutdown).await?;
+                (sandbox, existing_workdir, existing_ro, false)
+            }
+            Err(error) => return Err(error),
+        }
     };
 
-    run_agent_command(&sandbox, agent, &workspace, &bindings, &args).await
+    let seed_result = async {
+        seed_agent_config_if_needed(&sandbox, agent, &bindings, opts.shutdown).await?;
+        seed_git_author_if_needed(&sandbox, &workspace, opts.shutdown).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = seed_result {
+        if state::is_interrupted(&error) && created_fresh {
+            cleanup_partial_sandbox(&name).await;
+        }
+        return Err(error);
+    }
+
+    Ok(EnsuredSandbox {
+        sandbox,
+        name,
+        workspace,
+        effective_workdir,
+        effective_read_only,
+        bindings,
+    })
+}
+
+/// Reject combining an agent address alias (`claude:reviewer`) with `--name`.
+pub fn reject_alias_with_name(addr: &AgentAddress, name: Option<&str>) -> anyhow::Result<()> {
+    if addr.alias().is_some() && name.is_some() {
+        anyhow::bail!(
+            "cannot combine agent address alias (`{addr}`) with `--name`; use either `{addr}` or `--name`"
+        );
+    }
+    Ok(())
 }
 
 /// Return whether a sandbox record carries the `agent.managed=true` label.
@@ -165,18 +397,59 @@ pub fn is_agent_managed(handle: &SandboxRecord) -> bool {
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
+fn inspect_existing_workspace(config: &SandboxConfig) -> (String, bool) {
+    let workdir = config
+        .spec
+        .runtime
+        .workdir
+        .clone()
+        .unwrap_or_else(|| DEFAULT_GUEST_WORKSPACE.to_string());
+    let read_only = config
+        .spec
+        .mounts
+        .iter()
+        .find_map(|mount| match mount {
+            VolumeMount::Bind { guest, options, .. } if guest == &workdir => Some(options.readonly),
+            _ => None,
+        })
+        .or_else(|| {
+            config.spec.mounts.iter().find_map(|mount| match mount {
+                VolumeMount::Bind { guest, options, .. } if guest == DEFAULT_GUEST_WORKSPACE => {
+                    Some(options.readonly)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(false);
+    (workdir, read_only)
+}
+
 fn validate_reattach_config(
     name: &str,
     config: &SandboxConfig,
-    agent: AgentKind,
+    addr: &AgentAddress,
     workspace: &ResolvedWorkspace,
-) -> anyhow::Result<()> {
+    explicit_name: bool,
+    mode: ReattachMode,
+) -> anyhow::Result<(String, bool)> {
+    let agent = addr.kind();
     if let Some(found_agent) = config.spec.labels.get(LABEL_KIND)
         && found_agent != agent.as_str()
     {
         anyhow::bail!(
             "sandbox `{name}` was created for agent `{found_agent}`, not `{agent}`; choose another `--name` or pass `--fresh`"
         );
+    }
+
+    if !explicit_name {
+        let found_alias = config.spec.labels.get(LABEL_ALIAS).map(String::as_str);
+        if found_alias != addr.alias() {
+            anyhow::bail!(
+                "sandbox `{name}` has alias `{}` instead of `{}`; choose another address or pass `--fresh`",
+                found_alias.unwrap_or("(default)"),
+                addr.alias().unwrap_or("(default)")
+            );
+        }
     }
 
     if let Some(found_hash) = config.spec.labels.get(LABEL_WORKSPACE_HASH)
@@ -194,24 +467,41 @@ fn validate_reattach_config(
         );
     }
 
-    let existing_workdir = config.spec.runtime.workdir.as_deref();
-    if existing_workdir != Some(workspace.guest_path.as_str()) {
+    let (existing_workdir, existing_ro) = inspect_existing_workspace(config);
+
+    // `--read-only` is always a hard guarantee: never attach a read-only request to a writable sandbox.
+    if workspace.read_only && !existing_ro {
         anyhow::bail!(
-            "sandbox `{name}` mounts its workspace at `{}` instead of `{}`; choose another `--name` or pass `--fresh`",
-            existing_workdir.unwrap_or("(unset)"),
-            workspace.guest_path
+            "sandbox `{name}` mounts its workspace read-write and cannot be attached with `--read-only`; use a named agent (e.g. `{}:readonly --read-only`) or pass `--fresh`",
+            agent.as_str()
         );
     }
 
-    let existing_extras = collect_existing_extra_mounts(config);
-    let requested_extras = collect_requested_extra_mounts(workspace);
-    if existing_extras != requested_extras {
-        anyhow::bail!(
-            "sandbox `{name}` has different extra mounts than requested; choose another `--name` or pass `--fresh`"
-        );
+    if mode == ReattachMode::Strict {
+        if config.spec.runtime.workdir.as_deref() != Some(workspace.guest_path.as_str()) {
+            anyhow::bail!(
+                "sandbox `{name}` mounts its workspace at `{}` instead of `{}`; choose another `--name` or pass `--fresh`",
+                config.spec.runtime.workdir.as_deref().unwrap_or("(unset)"),
+                workspace.guest_path
+            );
+        }
+
+        if !workspace.read_only && existing_ro {
+            anyhow::bail!(
+                "sandbox `{name}` mounts its workspace read-only; pass `--read-only` to attach, use another agent name, or pass `--fresh` to recreate it writable"
+            );
+        }
+
+        let existing_extras = collect_existing_extra_mounts(config);
+        let requested_extras = collect_requested_extra_mounts(workspace);
+        if existing_extras != requested_extras {
+            anyhow::bail!(
+                "sandbox `{name}` has different extra mounts than requested; choose another `--name` or pass `--fresh`"
+            );
+        }
     }
 
-    Ok(())
+    Ok((existing_workdir, existing_ro))
 }
 
 fn collect_existing_extra_mounts(config: &SandboxConfig) -> BTreeSet<(String, PathBuf, bool)> {
@@ -248,28 +538,22 @@ fn collect_requested_extra_mounts(
         .collect()
 }
 
-fn ignored_reattach_flags(args: &AgentRunArgs) -> Vec<&'static str> {
+fn ignored_reattach_flags(
+    cpus: Option<u8>,
+    memory: Option<&str>,
+    idle_timeout: Option<&str>,
+) -> Vec<&'static str> {
     let mut ignored = Vec::new();
-    if args.cpus.is_some() {
+    if cpus.is_some() {
         ignored.push("--cpus");
     }
-    if args.memory.is_some() {
+    if memory.is_some() {
         ignored.push("--memory");
     }
-    if args.idle_timeout.is_some() {
+    if idle_timeout.is_some() {
         ignored.push("--idle-timeout");
     }
     ignored
-}
-
-fn warn_ignored_reattach_flags(name: &str, args: &AgentRunArgs) {
-    let ignored = ignored_reattach_flags(args);
-    if !ignored.is_empty() {
-        ui::warn(&format!(
-            "sandbox `{name}` already exists; ignoring {} (pass `--fresh` to recreate with new settings)",
-            ignored.join(", ")
-        ));
-    }
 }
 
 fn verify_stored_secrets_exist(
@@ -339,7 +623,15 @@ async fn remove_sandbox_for_fresh(
     } else {
         ui::Spinner::start("Removing", name)
     };
-    common::selected_context()?.sandboxes().remove(name).await?;
+    let context = common::selected_context()?;
+    context.sandboxes().remove(name).await?;
+    if let Some(local) = context.as_local()
+        && let Err(error) = state::remove_sandbox_sessions(&state::agents_dir(local), name)
+    {
+        ui::warn(&format!(
+            "failed to remove stored sessions for `{name}`: {error}"
+        ));
+    }
     spinner.finish_success("Removed");
     Ok(())
 }
@@ -349,7 +641,9 @@ async fn reattach_existing(
     agent: AgentKind,
     bindings: &[BoundSecret],
     quiet: bool,
+    shutdown: &ShutdownSignal,
 ) -> anyhow::Result<Sandbox> {
+    shutdown.check_cancelled()?;
     let name = handle.name().to_string();
     let config = handle.config()?;
     let missing = missing_bindings(&config, bindings);
@@ -379,7 +673,10 @@ async fn reattach_existing(
                         s
                     });
                 }
-                modify.apply().await?;
+                state::race_cancel(shutdown, async {
+                    modify.apply().await.map_err(anyhow::Error::from)
+                })
+                .await?;
                 if !quiet {
                     let names: Vec<&str> = missing.iter().map(|b| b.env_var).collect();
                     ui::notice(
@@ -403,25 +700,37 @@ async fn reattach_existing(
     }
 
     match status {
-        SandboxStatus::Running | SandboxStatus::Draining => Ok(handle.connect().await?),
+        SandboxStatus::Running | SandboxStatus::Draining => {
+            state::race_cancel(shutdown, async {
+                handle.connect().await.map_err(anyhow::Error::from)
+            })
+            .await
+        }
         SandboxStatus::Stopped | SandboxStatus::Crashed => {
             let spinner = if quiet {
                 ui::Spinner::quiet()
             } else {
                 ui::Spinner::start("Starting", &name)
             };
-            let sandbox = match handle.start().await {
+            let start_result = state::race_cancel(shutdown, async {
+                handle.start().await.map_err(anyhow::Error::from)
+            })
+            .await;
+            let sandbox = match start_result {
                 Ok(sandbox) => {
                     spinner.finish_clear();
                     sandbox
                 }
                 Err(error) => {
                     spinner.finish_clear();
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
             // Detach immediately so exiting this terminal never stops the VM under other sessions.
-            sandbox.detach().await?;
+            state::race_cancel(shutdown, async {
+                sandbox.detach().await.map_err(anyhow::Error::from)
+            })
+            .await?;
             Ok(sandbox)
         }
         other => anyhow::bail!("sandbox `{name}` is in state {other:?} and cannot be attached"),
@@ -431,7 +740,7 @@ async fn reattach_existing(
 #[allow(clippy::too_many_arguments)]
 async fn create_from_template(
     name: &str,
-    agent: AgentKind,
+    addr: &AgentAddress,
     workspace: &ResolvedWorkspace,
     checkpoint: &microsandbox::snapshot::Checkpoint,
     cpus: u8,
@@ -439,7 +748,10 @@ async fn create_from_template(
     idle_timeout: Duration,
     bindings: &[BoundSecret],
     quiet: bool,
+    shutdown: &ShutdownSignal,
 ) -> anyhow::Result<Sandbox> {
+    shutdown.check_cancelled()?;
+    let agent = addr.kind();
     let context = common::selected_context()?;
     let mut builder = context
         .sandboxes()
@@ -456,15 +768,18 @@ async fn create_from_template(
         builder = builder.env(key, value);
     }
 
-    for (key, value) in workspace.labels(agent) {
+    for (key, value) in workspace.labels(addr) {
         builder = builder.label(key, value);
     }
 
     let ws_host = workspace.host_path.clone();
+    let ws_ro = workspace.read_only;
     builder = builder.volume(&workspace.guest_path, move |m| {
-        m.bind(&ws_host)
+        let m = m
+            .bind(&ws_host)
             .owner(AGENT_UID, AGENT_GID)
-            .host_permissions(HostPermissions::Mirror)
+            .host_permissions(HostPermissions::Mirror);
+        if ws_ro { m.readonly() } else { m }
     });
 
     if let Some(ref hooks_host) = workspace.git_hooks_host_path {
@@ -504,28 +819,81 @@ async fn create_from_template(
         });
     }
 
-    let (mut progress, task) = builder.detached(true).create_detached_with_progress()?;
+    let (mut progress, mut task) = builder.detached(true).create_detached_with_progress()?;
     let mut display = if quiet {
         ui::PullProgressDisplay::quiet(name)
     } else {
         ui::PullProgressDisplay::new(name)
     };
-    while let Some(event) = progress.recv().await {
-        display.handle_creation_event(event);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                display.finish();
+                task.abort();
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+                cleanup_partial_sandbox(name).await;
+                return Err(state::interrupted_error());
+            }
+            event = progress.recv() => match event {
+                Some(event) => display.handle_creation_event(event),
+                None => break,
+            }
+        }
     }
     display.finish();
 
-    let sandbox = match task.await {
+    let task_result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+            cleanup_partial_sandbox(name).await;
+            return Err(state::interrupted_error());
+        }
+        res = &mut task => res,
+    };
+
+    let sandbox = match task_result {
         Ok(Ok(sandbox)) => sandbox,
         Ok(Err(error)) => {
+            if !matches!(error, MicrosandboxError::SandboxAlreadyExists(_)) {
+                cleanup_partial_sandbox(name).await;
+            }
             return Err(anyhow::Error::new(error)
                 .context(format!("failed to create agent sandbox `{name}`")));
         }
-        Err(error) => return Err(anyhow::anyhow!("agent create task panicked: {error}")),
+        Err(error) => {
+            cleanup_partial_sandbox(name).await;
+            return Err(anyhow::anyhow!("agent create task panicked: {error}"));
+        }
     };
 
-    sandbox.detach().await?;
+    if let Err(error) = state::race_cancel(shutdown, async {
+        sandbox.detach().await.map_err(anyhow::Error::from)
+    })
+    .await
+    {
+        if state::is_interrupted(&error) {
+            let _ = sandbox.kill_with_timeout(Duration::from_secs(2)).await;
+            cleanup_partial_sandbox(name).await;
+        }
+        return Err(error);
+    }
     Ok(sandbox)
+}
+
+async fn cleanup_partial_sandbox(name: &str) {
+    if let Ok(handle) = common::sandbox_record(name).await {
+        let _ = handle.kill_with_timeout(Duration::from_secs(2)).await;
+    }
+    if let Ok(context) = common::selected_context() {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(3), context.sandboxes().remove(name)).await;
+        if let Some(local) = context.as_local() {
+            let _ = state::remove_sandbox_sessions(&state::agents_dir(local), name);
+        }
+    }
 }
 
 async fn run_agent_command(
@@ -534,10 +902,8 @@ async fn run_agent_command(
     workspace: &ResolvedWorkspace,
     bindings: &[BoundSecret],
     args: &AgentRunArgs,
+    shutdown: &ShutdownSignal,
 ) -> anyhow::Result<()> {
-    seed_agent_config_if_needed(sandbox, agent, bindings).await?;
-    seed_git_author_if_needed(sandbox, workspace).await?;
-
     let has_primary_secret = !bindings.is_empty();
     if !args.quiet
         && !has_primary_secret
@@ -580,9 +946,17 @@ async fn run_agent_command(
             .user(AGENT_USER)
             .cwd(&workspace.guest_path);
         if io::stdin().is_terminal() {
-            exec::run_stream_no_stdin(sandbox, cmd, options, None, true).await?
+            state::race_cancel(
+                shutdown,
+                exec::run_stream_no_stdin(sandbox, cmd, options, None, true),
+            )
+            .await?
         } else {
-            exec::run_piped(sandbox, cmd, options, None, true, false).await?
+            state::race_cancel(
+                shutdown,
+                exec::run_piped(sandbox, cmd, options, None, true, false),
+            )
+            .await?
         }
     };
 
@@ -596,6 +970,7 @@ async fn seed_agent_config_if_needed(
     sandbox: &Sandbox,
     agent: AgentKind,
     bindings: &[BoundSecret],
+    shutdown: &ShutdownSignal,
 ) -> anyhow::Result<()> {
     let target = match agent {
         AgentKind::Claude
@@ -621,13 +996,17 @@ async fn seed_agent_config_if_needed(
         return Ok(());
     };
 
-    let read_out = sandbox
-        .exec_with("/bin/sh", |e| {
-            e.args(["-c", "if [ -f \"$1\" ]; then cat \"$1\"; fi", "_", &path])
-                .user(AGENT_USER)
-                .stdin_bytes(Vec::new())
-        })
-        .await?;
+    let read_out = state::race_cancel(shutdown, async {
+        sandbox
+            .exec_with("/bin/sh", |e| {
+                e.args(["-c", "if [ -f \"$1\" ]; then cat \"$1\"; fi", "_", &path])
+                    .user(AGENT_USER)
+                    .stdin_bytes(Vec::new())
+            })
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await?;
     if read_out.status().code != 0 {
         ui::warn(&format!(
             "failed to read {path}: {}",
@@ -648,18 +1027,22 @@ async fn seed_agent_config_if_needed(
         }
     };
 
-    let write_out = sandbox
-        .exec_with("/bin/sh", |e| {
-            e.args([
-                "-c",
-                "set -e; umask 077; mkdir -p \"$(dirname \"$1\")\"; tmp=\"$1.msb.tmp.$$\"; cat > \"$tmp\"; mv \"$tmp\" \"$1\"",
-                "_",
-                &path,
-            ])
-            .user(AGENT_USER)
-            .stdin_bytes(updated.into_bytes())
-        })
-        .await?;
+    let write_out = state::race_cancel(shutdown, async {
+        sandbox
+            .exec_with("/bin/sh", |e| {
+                e.args([
+                    "-c",
+                    "set -e; umask 077; mkdir -p \"$(dirname \"$1\")\"; tmp=\"$1.msb.tmp.$$\"; cat > \"$tmp\"; mv \"$tmp\" \"$1\"",
+                    "_",
+                    &path,
+                ])
+                .user(AGENT_USER)
+                .stdin_bytes(updated.into_bytes())
+            })
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await?;
     if write_out.status().code != 0 {
         ui::warn(&format!(
             "failed to seed {agent} config at {path}: {}",
@@ -678,6 +1061,7 @@ async fn seed_agent_config_if_needed(
 async fn seed_git_author_if_needed(
     sandbox: &Sandbox,
     workspace: &ResolvedWorkspace,
+    shutdown: &ShutdownSignal,
 ) -> anyhow::Result<()> {
     let (host_name, host_email) = read_host_git_author(&workspace.host_path);
     for (key, value) in [("user.name", host_name), ("user.email", host_email)] {
@@ -685,26 +1069,34 @@ async fn seed_git_author_if_needed(
             continue;
         };
 
-        let existing = sandbox
-            .exec_with("git", |e| {
-                e.args(["config", "--global", "--get", key])
-                    .user(AGENT_USER)
-                    .stdin_bytes(Vec::new())
-            })
-            .await?;
+        let existing = state::race_cancel(shutdown, async {
+            sandbox
+                .exec_with("git", |e| {
+                    e.args(["config", "--global", "--get", key])
+                        .user(AGENT_USER)
+                        .stdin_bytes(Vec::new())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await?;
         let already_set =
             existing.status().code == 0 && !existing.stdout().unwrap_or_default().trim().is_empty();
         if already_set {
             continue;
         }
 
-        let set_out = sandbox
-            .exec_with("git", |e| {
-                e.args(["config", "--global", key, &value])
-                    .user(AGENT_USER)
-                    .stdin_bytes(Vec::new())
-            })
-            .await?;
+        let set_out = state::race_cancel(shutdown, async {
+            sandbox
+                .exec_with("git", |e| {
+                    e.args(["config", "--global", key, &value])
+                        .user(AGENT_USER)
+                        .stdin_bytes(Vec::new())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await?;
         if set_out.status().code != 0 {
             ui::warn(&format!(
                 "failed to seed git {key} in guest: {}",
@@ -751,13 +1143,21 @@ fn is_sandbox_already_exists(error: &anyhow::Error) -> bool {
     })
 }
 
-async fn wait_while_starting(name: &str) -> anyhow::Result<SandboxRecord> {
+async fn wait_while_starting(
+    name: &str,
+    shutdown: &ShutdownSignal,
+) -> anyhow::Result<SandboxRecord> {
     const POLL_INTERVAL: Duration = Duration::from_millis(200);
     const MAX_WAIT: Duration = Duration::from_secs(30);
 
     let deadline = tokio::time::Instant::now() + MAX_WAIT;
     loop {
-        let handle = common::sandbox_record(name).await?;
+        let handle = state::race_cancel(shutdown, async {
+            common::sandbox_record(name)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await?;
         if !matches!(
             handle.status_snapshot(),
             SandboxStatus::Starting | SandboxStatus::Created
@@ -767,7 +1167,11 @@ async fn wait_while_starting(name: &str) -> anyhow::Result<SandboxRecord> {
         if tokio::time::Instant::now() >= deadline {
             return Ok(handle);
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Err(state::interrupted_error()),
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+        }
     }
 }
 
@@ -832,7 +1236,11 @@ mod tests {
 
     use super::*;
 
-    fn sample_workspace(dir: &std::path::Path, extra: &[String]) -> ResolvedWorkspace {
+    fn sample_workspace(
+        dir: &std::path::Path,
+        extra: &[String],
+        read_only: bool,
+    ) -> ResolvedWorkspace {
         let project = dir.join("proj");
         fs::create_dir_all(&project).unwrap();
         ResolvedWorkspace::resolve(
@@ -842,16 +1250,29 @@ mod tests {
                 .chain(extra.iter().cloned())
                 .collect::<Vec<_>>(),
             false,
+            read_only,
         )
         .unwrap()
     }
 
-    fn matching_config(agent: AgentKind, workspace: &ResolvedWorkspace) -> SandboxConfig {
+    fn matching_config(addr: &AgentAddress, workspace: &ResolvedWorkspace) -> SandboxConfig {
         let mut config = SandboxConfig::default();
-        for (k, v) in workspace.labels(agent) {
+        for (k, v) in workspace.labels(addr) {
             config.spec.labels.insert(k.to_string(), v);
         }
         config.spec.runtime.workdir = Some(workspace.guest_path.clone());
+        config.spec.mounts.push(VolumeMount::Bind {
+            host: workspace.host_path.clone(),
+            guest: workspace.guest_path.clone(),
+            options: MountOptions {
+                readonly: workspace.read_only,
+                ..MountOptions::default()
+            },
+            stat_virtualization: StatVirtualization::Strict,
+            host_permissions: HostPermissions::Mirror,
+            follow_root_symlinks: false,
+            quota_mib: None,
+        });
         for extra in &workspace.extra_mounts {
             config.spec.mounts.push(VolumeMount::Bind {
                 host: extra.host_path.clone(),
@@ -923,51 +1344,174 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let docs = dir.path().join("docs");
         fs::create_dir_all(&docs).unwrap();
-        let ws = sample_workspace(dir.path(), &[]);
-        let ws_with_extra = sample_workspace(dir.path(), &[format!("{}:ro", docs.display())]);
-        let config = matching_config(AgentKind::Claude, &ws);
+        let ws = sample_workspace(dir.path(), &[], false);
+        let ws_ro = sample_workspace(dir.path(), &[], true);
+        let ws_with_extra =
+            sample_workspace(dir.path(), &[format!("{}:ro", docs.display())], false);
+        let claude: AgentAddress = "claude".parse().unwrap();
+        let opencode: AgentAddress = "opencode".parse().unwrap();
+        let config = matching_config(&claude, &ws);
+        let config_ro = matching_config(&claude, &ws_ro);
 
-        assert!(validate_reattach_config("s", &config, AgentKind::Claude, &ws).is_ok());
+        assert!(
+            validate_reattach_config("s", &config, &claude, &ws, false, ReattachMode::Strict)
+                .is_ok()
+        );
+        assert!(
+            validate_reattach_config(
+                "s",
+                &config_ro,
+                &claude,
+                &ws_ro,
+                false,
+                ReattachMode::Strict
+            )
+            .is_ok()
+        );
 
-        let wrong_agent = validate_reattach_config("s", &config, AgentKind::Opencode, &ws)
-            .unwrap_err()
-            .to_string();
+        let wrong_agent =
+            validate_reattach_config("s", &config, &opencode, &ws, false, ReattachMode::Strict)
+                .unwrap_err()
+                .to_string();
         assert!(wrong_agent.contains("claude") && wrong_agent.contains("opencode"));
 
         let other_dir = tempfile::tempdir().unwrap();
-        let other_ws = sample_workspace(other_dir.path(), &[]);
-        let wrong_ws = validate_reattach_config("s", &config, AgentKind::Claude, &other_ws)
-            .unwrap_err()
-            .to_string();
+        let other_ws = sample_workspace(other_dir.path(), &[], false);
+        let wrong_ws = validate_reattach_config(
+            "s",
+            &config,
+            &claude,
+            &other_ws,
+            false,
+            ReattachMode::Strict,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(wrong_ws.contains("belongs to workspace"));
 
         let mut mirrored_ws = ws.clone();
         mirrored_ws.guest_path = "/tmp/some-mirrored-path".to_string();
-        let wrong_workdir = validate_reattach_config("s", &config, AgentKind::Claude, &mirrored_ws)
-            .unwrap_err()
-            .to_string();
+        let wrong_workdir = validate_reattach_config(
+            "s",
+            &config,
+            &claude,
+            &mirrored_ws,
+            false,
+            ReattachMode::Strict,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(wrong_workdir.contains("--fresh"));
 
-        let wrong_extras =
-            validate_reattach_config("s", &config, AgentKind::Claude, &ws_with_extra)
+        let ro_on_rw =
+            validate_reattach_config("s", &config, &claude, &ws_ro, false, ReattachMode::Strict)
                 .unwrap_err()
                 .to_string();
+        assert!(ro_on_rw.contains("read-write") && ro_on_rw.contains("--read-only"));
+
+        let rw_on_ro =
+            validate_reattach_config("s", &config_ro, &claude, &ws, false, ReattachMode::Strict)
+                .unwrap_err()
+                .to_string();
+        assert!(rw_on_ro.contains("read-only"));
+
+        let wrong_extras = validate_reattach_config(
+            "s",
+            &config,
+            &claude,
+            &ws_with_extra,
+            false,
+            ReattachMode::Strict,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(wrong_extras.contains("extra mounts"));
+
+        // ExistingAsCreated keeps existing access, extras, and mirrored workdir,
+        // while still enforcing --read-only and identity checks.
+        let (eff_wd, eff_ro) = validate_reattach_config(
+            "s",
+            &config_ro,
+            &claude,
+            &ws,
+            false,
+            ReattachMode::ExistingAsCreated,
+        )
+        .unwrap();
+        assert_eq!(eff_wd, ws.guest_path);
+        assert!(eff_ro);
+
+        let extra_cfg = matching_config(&claude, &ws_with_extra);
+        assert!(
+            validate_reattach_config(
+                "s",
+                &extra_cfg,
+                &claude,
+                &ws,
+                false,
+                ReattachMode::ExistingAsCreated
+            )
+            .is_ok()
+        );
+
+        let mirrored_cfg = matching_config(&claude, &mirrored_ws);
+        let (eff_mirrored, eff_mirrored_ro) = validate_reattach_config(
+            "s",
+            &mirrored_cfg,
+            &claude,
+            &ws,
+            false,
+            ReattachMode::ExistingAsCreated,
+        )
+        .unwrap();
+        assert_eq!(eff_mirrored, "/tmp/some-mirrored-path");
+        assert!(!eff_mirrored_ro);
+
+        assert!(
+            validate_reattach_config(
+                "s",
+                &config,
+                &claude,
+                &ws_ro,
+                false,
+                ReattachMode::ExistingAsCreated
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reattach_config(
+                "s",
+                &config,
+                &opencode,
+                &ws,
+                false,
+                ReattachMode::ExistingAsCreated
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reattach_config(
+                "s",
+                &config,
+                &claude,
+                &other_ws,
+                false,
+                ReattachMode::ExistingAsCreated
+            )
+            .is_err()
+        );
+
+        let aliased: AgentAddress = "claude:reviewer".parse().unwrap();
+        assert!(reject_alias_with_name(&aliased, Some("custom")).is_err());
+        assert!(reject_alias_with_name(&aliased, None).is_ok());
+        assert!(reject_alias_with_name(&claude, Some("custom")).is_ok());
     }
 
     #[test]
     fn ignored_reattach_flags_lists_only_supplied_flags() {
-        let empty = AgentRunArgs::default();
-        assert!(ignored_reattach_flags(&empty).is_empty());
-
-        let full = AgentRunArgs {
-            cpus: Some(4),
-            memory: Some("8G".to_string()),
-            idle_timeout: Some("10m".to_string()),
-            ..AgentRunArgs::default()
-        };
+        assert!(ignored_reattach_flags(None, None, None).is_empty());
         assert_eq!(
-            ignored_reattach_flags(&full),
+            ignored_reattach_flags(Some(4), Some("8G"), Some("10m")),
             vec!["--cpus", "--memory", "--idle-timeout"]
         );
     }

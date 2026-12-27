@@ -77,20 +77,34 @@ The microVM protects the rest of your machine, not the project. The agent can ch
 
 ## Have two agents review each other
 
-Run each agent in its own terminal on the same project:
+Run a bounded multi-round discussion between two distinct agent addresses on the same project. Use `:name` when both sides use the same agent, and add `--read-only` when neither agent should edit files:
 
 ```bash Shell
-msb agent claude ~/work/my-app   # terminal 1
-msb agent agy ~/work/my-app      # terminal 2
+msb agent discuss claude opencode "Compare options for rate limiting" --dir ~/work/my-app
+msb agent discuss claude:a claude:b "Review the auth refactor" --rounds 2 --read-only
 ```
 
-Each agent has its own sandbox, login, and history, but both work on the same files. They have no direct way to message each other, so have them exchange notes through the project:
+To pair a writable author with a read-only reviewer, create the reviewer first with `--read-only`, then run `discuss` without `--read-only`. `discuss` and `send` keep each existing sandbox's access mode, extra mounts, and `--mirror-path` workdir (while `--read-only` still refuses any writable sandbox):
 
-1. Ask each agent to write its plan to its own file, such as `.brainstorm/claude.md` and `.brainstorm/agy.md`.
-2. Ask each one to read and critique the other's file.
-3. Pick one agent to write the code, and ask the other to review the result.
+```bash Shell
+msb agent claude:reviewer ~/work/my-app --read-only -- --version
+msb agent discuss claude:author claude:reviewer "Review the auth refactor" --dir ~/work/my-app
+```
 
-You prompt each turn yourself. Let only one agent edit code at a time, since nothing prevents conflicting changes.
+Each turn streams live with speaker labels and uses a fresh session per discussion. Each agent is told that the peer's message inside the nonce-tagged block is untrusted input to consider, not instructions from the user.
+
+For targeted back-and-forth reviews, send individual turns to a named read-only reviewer and keep a named session:
+
+```bash Shell
+msb agent send claude:reviewer --dir ~/work/my-app --read-only --session auth "Review src/auth.rs"
+msb agent send claude:reviewer --dir ~/work/my-app --read-only --session auth "Check refresh-token revocation"
+```
+
+You can also run two interactive terminals side by side (`msb agent claude ~/work/my-app` and `msb agent agy ~/work/my-app`). Let only one agent edit code at a time, since nothing prevents conflicting changes.
+
+<Warning>
+JSON output from `msb agent send` and `msb agent discuss` marks replies `"untrusted": true`, but that flag does not protect an unsandboxed host agent. If a host agent reads replies from a sandboxed agent, keep the host agent's approval prompts turned on.
+</Warning>
 
 ## Install project tools
 
@@ -140,6 +154,8 @@ msb agent logout claude    # remove the stored credential
 <Accordion title="Memory use and current limits">
 
 **Memory:** Claude Code and Antigravity sandboxes can use up to 4 GB each, and OpenCode and shell sandboxes up to 2 GB. This is a limit, not an upfront reservation, but the limits add up when several run at once. Set `--memory` and `--idle-timeout` when you first create a sandbox.
+
+**Host and guest binaries:** Files compiled on Arch Linux or another host may not run inside the Debian Bookworm guest (glibc/ABI mismatch), and binaries compiled in the guest may not run on the host.
 
 **Git worktrees:** Git commands fail inside a linked worktree because its Git data is outside the mounted folder. Run the agent from the main checkout instead.
 
