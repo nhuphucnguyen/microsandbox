@@ -24,8 +24,8 @@ use super::workspace::{
 /// Arguments for `msb agent ls`.
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// List agent sandboxes across all directories instead of only the current directory.
-    #[arg(short = 'a', long)]
+    /// Accepted as a hidden no-op; `msb agent ls` always lists all projects, current folder first.
+    #[arg(short = 'a', long, hide = true)]
     pub all: bool,
 
     /// Output format (json).
@@ -85,13 +85,20 @@ struct AgentLsEntry {
     sessions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectGroup {
+    header_path: String,
+    is_current: bool,
+    entries: Vec<AgentLsEntry>,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// List agent-managed sandboxes grouped by project (current directory by default).
+/// List agent-managed sandboxes across all projects, with the current folder first.
 pub async fn run_ls(args: LsArgs) -> anyhow::Result<()> {
-    let sandboxes = list_managed_sandboxes(args.all).await?;
+    let sandboxes = list_managed_sandboxes(true).await?;
     let context = common::selected_context()?;
     let agents_dir = context.as_local().map(state::agents_dir);
 
@@ -99,17 +106,11 @@ pub async fn run_ls(args: LsArgs) -> anyhow::Result<()> {
         .iter()
         .map(|handle| extract_ls_entry(handle, agents_dir.as_deref()))
         .collect();
-    let grouped = group_entries_by_project(entries);
+    let current_hash = current_dir_workspace_hash();
+    let grouped = group_entries_by_project(entries, current_hash.as_deref());
 
     if args.format == Some(OutputFormat::Json) {
-        let json_entries: Vec<serde_json::Value> = grouped
-            .into_iter()
-            .flat_map(|(_, mut project_entries)| {
-                project_entries.sort_by(|a, b| (&a.address, &a.name).cmp(&(&b.address, &b.name)));
-                project_entries
-            })
-            .map(ls_entry_to_json)
-            .collect();
+        let json_entries = ordered_json_entries(grouped);
         println!("{}", serde_json::to_string_pretty(&json_entries)?);
         return Ok(());
     }
@@ -119,15 +120,18 @@ pub async fn run_ls(args: LsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    for (idx, (project_path, mut project_entries)) in grouped.into_iter().enumerate() {
+    for (idx, mut group) in grouped.into_iter().enumerate() {
         if idx > 0 {
             println!();
         }
-        println!("{}", style(&project_path).bold());
-        project_entries.sort_by(|a, b| (&a.address, &a.name).cmp(&(&b.address, &b.name)));
+        let header = format_group_header(&group.header_path, group.is_current);
+        println!("{}", style(&header).bold());
+        group
+            .entries
+            .sort_by(|a, b| (&a.address, &a.name).cmp(&(&b.address, &b.name)));
 
         let mut table = ui::Table::new(&["ADDRESS", "ACCESS", "STATUS", "SESSIONS", "NAME"]);
-        for entry in project_entries {
+        for entry in group.entries {
             let sessions_display = format_sessions_summary(&entry.sessions);
             table.add_row(vec![
                 entry.address,
@@ -252,12 +256,51 @@ pub async fn run_rm(args: RmArgs) -> anyhow::Result<()> {
 //--------------------------------------------------------------------------------------------------
 
 async fn list_managed_sandboxes(all: bool) -> anyhow::Result<Vec<SandboxRecord>> {
+    let selectors = managed_sandbox_selectors(all, None)?;
+    common::list_sandboxes(&selectors).await
+}
+
+fn managed_sandbox_selectors(all: bool, cwd: Option<&Path>) -> anyhow::Result<Vec<String>> {
     let mut selectors = vec![format!("{LABEL_MANAGED}={LABEL_MANAGED_VALUE}")];
     if !all {
-        let hash = ResolvedWorkspace::hash_for_dir(&std::env::current_dir()?)?;
+        let dir = match cwd {
+            Some(path) => path.to_path_buf(),
+            None => std::env::current_dir()?,
+        };
+        let hash = ResolvedWorkspace::hash_for_dir(&dir)?;
         selectors.push(format!("{LABEL_WORKSPACE_HASH}={hash}"));
     }
-    common::list_sandboxes(&selectors).await
+    Ok(selectors)
+}
+
+fn current_workspace_hash_for_dir(dir: &Path) -> Option<String> {
+    ResolvedWorkspace::hash_for_dir(dir).ok()
+}
+
+fn current_dir_workspace_hash() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    current_workspace_hash_for_dir(&cwd)
+}
+
+fn format_group_header(project_path: &str, is_current: bool) -> String {
+    if is_current {
+        format!("{project_path} (current folder)")
+    } else {
+        project_path.to_string()
+    }
+}
+
+fn ordered_json_entries(grouped: Vec<ProjectGroup>) -> Vec<serde_json::Value> {
+    grouped
+        .into_iter()
+        .flat_map(|mut group| {
+            group
+                .entries
+                .sort_by(|a, b| (&a.address, &a.name).cmp(&(&b.address, &b.name)));
+            group.entries
+        })
+        .map(ls_entry_to_json)
+        .collect()
 }
 
 async fn resolve_targets(name: Option<&str>, all: bool) -> anyhow::Result<Vec<SandboxRecord>> {
@@ -454,7 +497,10 @@ fn format_sessions_summary(sessions: &[String]) -> String {
     }
 }
 
-fn group_entries_by_project(entries: Vec<AgentLsEntry>) -> Vec<(String, Vec<AgentLsEntry>)> {
+fn group_entries_by_project(
+    entries: Vec<AgentLsEntry>,
+    current_workspace_hash: Option<&str>,
+) -> Vec<ProjectGroup> {
     let mut by_hash: BTreeMap<String, Vec<AgentLsEntry>> = BTreeMap::new();
     for entry in entries {
         let key = if entry.workspace_hash.is_empty() {
@@ -465,17 +511,24 @@ fn group_entries_by_project(entries: Vec<AgentLsEntry>) -> Vec<(String, Vec<Agen
         by_hash.entry(key).or_default().push(entry);
     }
 
-    let mut groups: Vec<(String, String, Vec<AgentLsEntry>)> = by_hash
+    let mut groups: Vec<(bool, String, String, Vec<AgentLsEntry>)> = by_hash
         .into_iter()
-        .map(|(hash, items)| {
+        .map(|(key, items)| {
             let header_path = resolve_group_header_path(&items);
-            (header_path, hash, items)
+            let is_current = current_workspace_hash
+                .filter(|h| !h.is_empty())
+                .is_some_and(|h| items.first().is_some_and(|e| e.workspace_hash == h));
+            (is_current, header_path, key, items)
         })
         .collect();
-    groups.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    groups.sort_by(|a, b| (!a.0, &a.1, &a.2).cmp(&(!b.0, &b.1, &b.2)));
     groups
         .into_iter()
-        .map(|(path, _, items)| (path, items))
+        .map(|(is_current, header_path, _, entries)| ProjectGroup {
+            header_path,
+            is_current,
+            entries,
+        })
         .collect()
 }
 
@@ -584,12 +637,12 @@ mod tests {
         assert_eq!(e2.alias.as_deref(), Some("reviewer"));
         assert_eq!(e3.workspace_path, "/work/team-b/app");
 
-        let grouped = group_entries_by_project(vec![e1, e2, e3]);
+        let grouped = group_entries_by_project(vec![e1, e2, e3], None);
         assert_eq!(grouped.len(), 2);
-        let keys: Vec<&str> = grouped.iter().map(|(path, _)| path.as_str()).collect();
+        let keys: Vec<&str> = grouped.iter().map(|g| g.header_path.as_str()).collect();
         assert_eq!(keys, vec!["/work/team-a/app", "/work/team-b/app"]);
-        assert_eq!(grouped[0].1.len(), 2);
-        assert_eq!(grouped[1].1.len(), 1);
+        assert_eq!(grouped[0].entries.len(), 2);
+        assert_eq!(grouped[1].entries.len(), 1);
     }
 
     #[test]
@@ -609,9 +662,211 @@ mod tests {
             vec![],
         );
 
-        let grouped = group_entries_by_project(vec![e1, e2]);
+        let grouped = group_entries_by_project(vec![e1, e2], None);
         assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped[0].1.len(), 2);
+        assert_eq!(grouped[0].entries.len(), 2);
+    }
+
+    #[test]
+    fn current_folder_group_sorts_first_even_when_path_sorts_last() {
+        let e_alpha = build_ls_entry_from_config(
+            "agent-claude-alpha-hash_a".into(),
+            &test_config("claude", None, "hash_a", "/work/alpha", false),
+            "Stopped".into(),
+            vec![],
+        );
+        let e_middle = build_ls_entry_from_config(
+            "agent-claude-middle-hash_m".into(),
+            &test_config("claude", None, "hash_m", "/work/middle", false),
+            "Stopped".into(),
+            vec![],
+        );
+        let e_zeta = build_ls_entry_from_config(
+            "agent-claude-zeta-hash_z".into(),
+            &test_config("claude", None, "hash_z", "/work/symlink-to-zeta", true),
+            "Running".into(),
+            vec!["main".into()],
+        );
+
+        let grouped = group_entries_by_project(vec![e_alpha, e_middle, e_zeta], Some("hash_z"));
+        let paths: Vec<&str> = grouped.iter().map(|g| g.header_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/work/symlink-to-zeta", "/work/alpha", "/work/middle"]
+        );
+        assert!(grouped[0].is_current);
+        assert!(!grouped[1].is_current);
+        assert!(!grouped[2].is_current);
+        assert_eq!(
+            format_group_header(&grouped[0].header_path, grouped[0].is_current),
+            "/work/symlink-to-zeta (current folder)"
+        );
+        assert_eq!(
+            format_group_header(&grouped[1].header_path, grouped[1].is_current),
+            "/work/alpha"
+        );
+
+        let json_entries = ordered_json_entries(grouped);
+        let json_names: Vec<&str> = json_entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            json_names,
+            vec![
+                "agent-claude-zeta-hash_z",
+                "agent-claude-alpha-hash_a",
+                "agent-claude-middle-hash_m",
+            ]
+        );
+        let first = json_entries[0].as_object().unwrap();
+        for key in [
+            "name",
+            "agent",
+            "alias",
+            "address",
+            "custom_name",
+            "workspace",
+            "workspace_hash",
+            "workspace_path",
+            "access",
+            "read_only",
+            "status",
+            "sessions",
+        ] {
+            assert!(first.contains_key(key), "missing json field: {key}");
+        }
+        assert_eq!(first.len(), 12);
+    }
+
+    #[test]
+    fn no_matching_current_folder_keeps_path_order_without_marker() {
+        let e_alpha = build_ls_entry_from_config(
+            "agent-claude-alpha-hash_a".into(),
+            &test_config("claude", None, "hash_a", "/work/alpha", false),
+            "Stopped".into(),
+            vec![],
+        );
+        let e_zeta = build_ls_entry_from_config(
+            "agent-claude-zeta-hash_z".into(),
+            &test_config("claude", None, "hash_z", "/work/zeta", false),
+            "Stopped".into(),
+            vec![],
+        );
+
+        let grouped = group_entries_by_project(vec![e_zeta, e_alpha], Some("hash_missing"));
+        let paths: Vec<&str> = grouped.iter().map(|g| g.header_path.as_str()).collect();
+        assert_eq!(paths, vec!["/work/alpha", "/work/zeta"]);
+        assert!(grouped.iter().all(|g| !g.is_current));
+    }
+
+    #[test]
+    fn unresolved_cwd_keeps_path_order_without_marker() {
+        let missing = PathBuf::from("/nonexistent-microsandbox-agent-ls-test-dir");
+        assert_eq!(current_workspace_hash_for_dir(&missing), None);
+
+        let e_alpha = build_ls_entry_from_config(
+            "agent-claude-alpha-hash_a".into(),
+            &test_config("claude", None, "hash_a", "/work/alpha", false),
+            "Stopped".into(),
+            vec![],
+        );
+        let e_zeta = build_ls_entry_from_config(
+            "agent-claude-zeta-hash_z".into(),
+            &test_config("claude", None, "hash_z", "/work/zeta", false),
+            "Stopped".into(),
+            vec![],
+        );
+        let e_empty = build_ls_entry_from_config(
+            "agent-claude-empty".into(),
+            &test_config("claude", None, "", "/work/empty", false),
+            "Stopped".into(),
+            vec![],
+        );
+
+        let grouped = group_entries_by_project(vec![e_zeta, e_empty, e_alpha], None);
+        let paths: Vec<&str> = grouped.iter().map(|g| g.header_path.as_str()).collect();
+        assert_eq!(paths, vec!["/work/alpha", "/work/empty", "/work/zeta"]);
+        assert!(grouped.iter().all(|g| !g.is_current));
+    }
+
+    #[test]
+    fn ls_parses_with_and_without_all_flag_and_hides_all_in_help() {
+        use clap::{CommandFactory, Parser};
+
+        use crate::commands::agent::{AgentArgs, AgentCommands};
+
+        #[derive(Debug, Parser)]
+        struct TestAgentCli {
+            #[command(flatten)]
+            agent: AgentArgs,
+        }
+
+        for argv in [
+            vec!["msb", "ls"],
+            vec!["msb", "ls", "--all"],
+            vec!["msb", "ls", "-a"],
+        ] {
+            let parsed = TestAgentCli::try_parse_from(argv).unwrap();
+            assert!(matches!(parsed.agent.command, Some(AgentCommands::Ls(_))));
+        }
+
+        let mut cmd = TestAgentCli::command();
+        let ls_help = cmd
+            .find_subcommand_mut("ls")
+            .expect("ls subcommand present")
+            .render_help()
+            .to_string();
+        assert!(!ls_help.contains("--all"), "unexpected --all in: {ls_help}");
+        assert!(
+            ls_help.contains("all projects") && ls_help.contains("current folder first"),
+            "unexpected ls help: {ls_help}"
+        );
+    }
+
+    #[test]
+    fn stop_and_rm_without_all_remain_scoped_to_current_folder() {
+        use clap::Parser;
+
+        use crate::commands::agent::{AgentArgs, AgentCommands};
+
+        #[derive(Debug, Parser)]
+        struct TestAgentCli {
+            #[command(flatten)]
+            agent: AgentArgs,
+        }
+
+        let stop = TestAgentCli::try_parse_from(["msb", "stop"]).unwrap();
+        let Some(AgentCommands::Stop(stop_args)) = stop.agent.command else {
+            panic!("expected stop subcommand");
+        };
+        assert!(!stop_args.all);
+        assert!(stop_args.name.is_none());
+
+        let rm = TestAgentCli::try_parse_from(["msb", "rm"]).unwrap();
+        let Some(AgentCommands::Rm(rm_args)) = rm.agent.command else {
+            panic!("expected rm subcommand");
+        };
+        assert!(!rm_args.all);
+        assert!(rm_args.name.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let expected_hash = ResolvedWorkspace::hash_for_dir(dir.path()).unwrap();
+
+        let scoped = managed_sandbox_selectors(false, Some(dir.path())).unwrap();
+        assert_eq!(
+            scoped,
+            vec![
+                format!("{LABEL_MANAGED}={LABEL_MANAGED_VALUE}"),
+                format!("{LABEL_WORKSPACE_HASH}={expected_hash}"),
+            ]
+        );
+
+        let all = managed_sandbox_selectors(true, Some(dir.path())).unwrap();
+        assert_eq!(all, vec![format!("{LABEL_MANAGED}={LABEL_MANAGED_VALUE}")]);
+
+        let missing = dir.path().join("does-not-exist");
+        assert!(managed_sandbox_selectors(false, Some(&missing)).is_err());
     }
 
     #[test]

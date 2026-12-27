@@ -112,7 +112,7 @@ The template includes Git, curl, and ripgrep, but not language runtimes. The age
 
 ```bash Shell
 cd ~/work/my-app
-msb agent ls
+msb agent ls  # all projects, current folder first
 msb exec -u root <NAME> -- sh -c 'apt-get update && apt-get install -y python3 python3-venv'
 ```
 
@@ -144,8 +144,10 @@ msb agent claude ~/work/my-app --fresh
 
 ## Clean up
 
+`msb agent ls` lists all projects (current folder first), while `msb agent stop` and `msb agent rm` act only on the current folder unless `--all` is passed.
+
 ```bash Shell
-msb agent ls --all         # every agent sandbox
+msb agent ls               # every agent sandbox, current folder first
 msb agent stop --all       # stop them and keep their data
 msb agent rm               # delete the sandboxes for the current folder
 msb agent logout claude    # remove the stored credential

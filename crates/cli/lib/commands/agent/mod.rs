@@ -56,7 +56,7 @@ pub enum AgentCommands {
     /// Show which provider credentials are stored on the host (never prints values).
     Status(auth::StatusArgs),
 
-    /// List agent-managed sandboxes (defaults to the current directory).
+    /// List agent-managed sandboxes across all projects (current folder first).
     #[command(visible_alias = "list")]
     Ls(lifecycle::LsArgs),
 

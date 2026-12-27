@@ -192,22 +192,22 @@ On headless Linux without a Secret Service daemon, set `MSB_SECRET_STORE=file` o
 
 ## Manage agent sandboxes and templates
 
-Lifecycle commands default to agent-managed sandboxes for the current directory and never modify sandboxes created outside `msb agent`.
+`msb agent ls` lists agent-managed sandboxes across all projects, with the current folder first. `msb agent stop` and `msb agent rm` act only on the current folder unless `--all` (or `--name <NAME>`) is passed. None of these commands modify sandboxes created outside `msb agent`.
 
 ```bash Shell
-msb agent ls                            # agent sandboxes for current directory, grouped by project
-msb agent ls --all                      # all agent sandboxes grouped by host folder path
-msb agent ls --format json              # JSON output (adds address, workspace_path, access, read_only, sessions)
+msb agent ls                            # all agent sandboxes, current folder first
+msb agent ls --format json              # JSON output (same order; adds address, workspace_path, access, read_only, sessions)
 msb agent stop                          # stop sandbox(es) for current directory
 msb agent stop --name <NAME>            # stop one named agent sandbox
 msb agent stop --all                    # stop all agent sandboxes
 msb agent rm                            # remove sandbox(es) and stored sessions for current directory
+msb agent rm --all                      # remove all agent sandboxes and stored sessions
 msb agent rm --force                    # force-kill running sandbox(es) before removal
 msb agent update claude                 # rebuild cached template snapshot for claude
 ```
 
-`msb agent ls` groups sandboxes by workspace hash so two directories with the same basename remain distinct, while the same project opened via a symlink stays in one group. Each project header shows the canonical host path read from the sandbox's own mount config (never stored in guest-visible labels), followed by each agent's address (`claude`, `claude:reviewer`, or `claude (--name custom)` for custom-named sandboxes), access mode (`rw` or `ro`), status, stored session summary (for example `main, auth (+4 discussions)`), and sandbox name.
+`msb agent ls` lists all projects with the current folder's group first (header marked `(current folder)` when the current folder has agent sandboxes), followed by all other projects in path order. It groups sandboxes by workspace hash so two directories with the same basename remain distinct, while the same project opened via a symlink stays in one group. Each project header shows the canonical host path read from the sandbox's own mount config (never stored in guest-visible labels), followed by each agent's address (`claude`, `claude:reviewer`, or `claude (--name custom)` for custom-named sandboxes), access mode (`rw` or `ro`), status, stored session summary (for example `main, auth (+4 discussions)`), and sandbox name.
 
-`msb agent ls --format json` keeps the existing `name`, `agent`, `workspace`, and `status` fields and adds `alias`, `address` (`null` when `custom_name` is `true`), `custom_name`, `workspace_hash`, `workspace_path`, `access`, `read_only`, and `sessions`.
+`msb agent ls --format json` emits entries in the same order as text output (current folder first, then other projects by path). It keeps the existing `name`, `agent`, `workspace`, and `status` fields and adds `alias`, `address` (`null` when `custom_name` is `true`), `custom_name`, `workspace_hash`, `workspace_path`, `access`, `read_only`, and `sessions`.
 
 `msb agent rm` and `msb agent <agent> --fresh` delete in-guest conversations, interactive logins stored on the sandbox's root disk, and host-side session mappings under `$MSB_HOME/agents/`.
